@@ -1,10 +1,28 @@
-# Freefall
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/freefall-logo-light.png">
+    <img src="assets/freefall-logo-light.png" alt="Freefall" width="320">
+  </picture>
+</h1>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-readme-hero-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/freefall-readme-hero-light.png">
+    <img src="assets/freefall-readme-hero-light.png" alt="Talk, it clicks. A spoken request, &quot;Find Jev in Directory&quot;, and the Freefall cursor moving to the search field of a contacts app on a Mac.">
+  </picture>
+</p>
 
 The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.
 
 Freefall is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
 ## How it works
+
+<p align="center">
+  <img src="assets/freefall-feature-how-it-works.png" alt="How Freefall works: the screen stream and voice feed a planner model that writes one command per line, a fast decision model answers quick questions, each line passes a safety gate and goes to the executor on your Mac, and fresh frames flow back. Esc twice stops everything; touching the mouse or keyboard pauses it.">
+</p>
 
 ```mermaid
 flowchart LR
@@ -142,6 +160,10 @@ Keys are read from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 - **Risk checks overlap with streaming.** Each command is assessed as soon as its line arrives, so safety does not wait for the whole reply.
 
 ## Freefall compared
+
+<p align="center">
+  <img src="assets/freefall-feature-compare.png" alt="Freefall compared with the two products in the table below on open source, models, platforms and price. Freefall: MIT, any model, macOS, free apart from your model usage.">
+</p>
 
 | | Freefall | OpenAI Skydive | HeyClicky |
 |---|---|---|---|
