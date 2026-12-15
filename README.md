@@ -1,0 +1,198 @@
+# Freefall
+
+The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.
+
+Freefall is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
+
+## How it works
+
+```mermaid
+flowchart LR
+    S[Screen stream<br/>change-gated, timestamped] --> P
+    V[Voice<br/>partial transcripts] --> D
+    D{Decision model<br/>for me? done? risky?} --> P
+    P[Planner model<br/>one command per line] -->|each line as it is written| G
+    D --> G
+    G[Safety gate<br/>rules, risk, confirmation] --> E[Executor<br/>mouse and keyboard]
+    E --> M[Your Mac]
+    M -->|fresh frames| S
+    U[You: Esc twice,<br/>mouse or keyboard] -.->|stop or pause| E
+```
+
+## Features
+
+Available now:
+
+- **Any model.** One `vendor:model` string picks the planner: OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio, vLLM or any OpenAI-compatible server. No vendor SDKs; every adapter is a thin HTTP client.
+- **Continuous screen.** ScreenCaptureKit capture that only sends changed frames, downscaled and timestamped. Retina and multi-display aware. Hide any app from capture with `--exclude-app <bundle id>`.
+- **Voice in.** Live microphone or a WAV file. Partial transcripts are checked while you speak, and the agent starts as soon as the request is complete.
+- **Commands run as they stream.** The planner writes one command per line (`click`, `type`, `press`, `drag`, `scroll`, ...) and each line runs the moment it is complete.
+- **Fast decision model.** Bounded questions (is this speech for me, is the step done, is this action risky, is the plan stale) go to a typed decision backend: OpenAI Decisions, structured output from any provider, TypeSafe, or an offline heuristic.
+- **Realtime and computer-use models.** OpenAI Realtime, Gemini Live and Gemini Computer Use are supported providers.
+- **Six clocks.** Every action logs observation, transport, inference, dispatch, app response and feedback time to local JSONL. `freefall replay` prints the table; `freefall bench` measures capture and provider latency.
+- **MCP server.** `freefall mcp` lets other agents (Claude Code, Codex, Cursor) watch the screen, start tasks and send commands through the same safety gate. See [Use it from other agents](#use-it-from-other-agents-mcp).
+- **Brain server.** `freefall serve` runs the planner, decision model, safety gate and task list behind a local WebSocket, so a native client can stream frames and audio to it.
+- **Safe by default.** Dry-run unless you pass `--live`. See [Safety](#safety).
+
+Landing next:
+
+- **Native macOS app.** Menu-bar app with an on-screen overlay and background input that leaves your pointer alone, built on the same brain.
+
+## Quickstart
+
+Requires macOS and Python 3.11+.
+
+```bash
+git clone https://github.com/walidboulanouar/freefall
+cd freefall
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"            # add ,voice for the microphone: ".[dev,voice]"
+```
+
+Grant Screen Recording, Accessibility and Input Monitoring to the terminal you run it from, then check your setup. `doctor` shows permissions and which API keys it can see (names only, never values):
+
+```bash
+freefall doctor
+```
+
+Dry run on your real screen. It prints the commands and the OS events they would cause, and injects nothing:
+
+```bash
+export OPENROUTER_API_KEY=...       # and OPENAI_API_KEY for the decision model
+freefall run --dry-run --text "search for Jev in the browser" \
+  --provider openrouter:anthropic/claude-haiku-5.5 --decider openai:gpt-6-luna
+```
+
+When the dry run looks right, go live. Freefall asks you to confirm first. Press **Esc twice** within one second to stop everything; touching the mouse or keyboard pauses the agent.
+
+```bash
+freefall run --live --text "search for Jev in the browser" \
+  --provider openrouter:anthropic/claude-haiku-5.5 --decider openai:gpt-6-luna
+```
+
+Talk instead of typing:
+
+```bash
+freefall run --voice --provider gemini:gemini-3.1-flash-lite           # microphone
+freefall run --voice-file hello.wav --provider gemini:gemini-3.1-flash-lite
+freefall replay runs/                                                  # timing table of the last run
+```
+
+## Use it from other agents (MCP)
+
+`freefall mcp` is an MCP server over stdio (or streamable HTTP with `--http 127.0.0.1:8766`). Put your provider keys in the environment the server starts in. If a client cannot find `freefall`, use the full path from `command -v freefall`.
+
+Claude Code:
+
+```bash
+claude mcp add freefall -- freefall mcp
+```
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.freefall]
+command = "freefall"
+args = ["mcp"]
+```
+
+Cursor (`.cursor/mcp.json`):
+
+```json
+{ "mcpServers": { "freefall": { "command": "freefall", "args": ["mcp"] } } }
+```
+
+Tools:
+
+| Tool | What it does |
+|---|---|
+| `freefall_observe` | Latest screen frame plus label, mode and tasks |
+| `freefall_run_task` | Start a task (`text`, `mode`, optional `provider` and `decider`); returns a task id |
+| `freefall_task_status`, `freefall_tasks` | Follow one task or list them |
+| `freefall_act` | Send command lines, validated and passed through the safety gate |
+| `freefall_decide` | Ask the decision model typed questions about the current frame |
+| `freefall_stop` | Stop the planner and cancel pending commands |
+| `freefall_set_mode` | Switch between `dry-run`, `background` and `drive` while idle |
+
+Until the native app lands, the MCP server captures the screen itself and runs in dry-run only: it returns the commands it would run, and injects nothing.
+
+## Use any model
+
+| Provider string | Uses |
+|---|---|
+| `openai:<model>` | OpenAI Responses API, streamed |
+| `openai-realtime:<model>` | OpenAI Realtime over WebSocket |
+| `anthropic:<model>` | Anthropic Messages API, streamed |
+| `gemini:<model>` | Google Gemini, streamed |
+| `gemini-live:<model>` | Gemini Live API (audio and frames in) |
+| `gemini-computer-use:<model>` | Gemini Computer Use, actions converted to commands |
+| `openrouter:<model id>` | any model on OpenRouter, e.g. `openrouter:anthropic/claude-haiku-5.5` |
+| `ollama:<model>`, `lmstudio:<model>`, `vllm:<model>`, `openai-compatible:<model>` | local or self-hosted servers |
+
+Decision models (`--decider`): `openai:gpt-6-luna` (OpenAI Decisions API), `structured:<provider string>` (JSON answers from any provider above), `jev` (TypeSafe), `local` (offline heuristics, used when no key is set).
+
+Keys are read from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, ...) at call time and never written to disk. Use another variable name with `--key-env anthropic=MY_CLAUDE_KEY`. See `.env.example`.
+
+## Why it feels fast
+
+- **Continuous screen, not screenshot turns.** Frames stream in as the screen changes, so the planner always sees a recent picture without waiting for a capture step.
+- **Commands dispatched line by line.** The first click runs while the model is still writing the second line.
+- **Quick judgments on a decision model.** Yes/no and pick-one questions go to a model built for them instead of the planner. On one screenshot, five typed judgments took 736 ms on the OpenAI Decisions API versus 2,619 ms to first text on the Responses API (single run, not a benchmark).
+- **Risk checks overlap with streaming.** Each command is assessed as soon as its line arrives, so safety does not wait for the whole reply.
+
+## Freefall compared
+
+| | Freefall | OpenAI Skydive | HeyClicky |
+|---|---|---|---|
+| Open source | Yes, MIT | No | No (an old MIT snapshot exists) |
+| Models | Any: OpenAI, Anthropic, Gemini, OpenRouter, local | OpenAI only | Chosen by the vendor |
+| Platforms | macOS | macOS | macOS and Windows |
+| Price | Free, you pay your model usage | ChatGPT Pro, from $100 a month | Free tier, $20 and $100 plans |
+
+Details for other products as of December 2026.
+
+## Command grammar
+
+```
+move X Y            click X Y [left|right|middle] [xN]     double X Y
+drag X1 Y1 X2 Y2    scroll X Y DX DY                        type "text"
+press KEY[+KEY]     hold KEY | release KEY                  wait MS
+hold mouse [left|right|middle] | release mouse
+inspect X Y W H     say "short spoken reply"                done "summary"
+task add "..." | task activate ID | task done ID | note "..."
+```
+
+Coordinates are screenshot pixels; the executor maps them to screen points.
+
+## Safety
+
+Freefall can see your screen and, in live mode, use your mouse and keyboard. It is built so you stay in charge:
+
+- **Dry-run is the default.** Nothing is injected unless you pass `--live` and confirm.
+- **Esc twice stops everything.** Press it twice within one second; held keys are released. Live mode refuses to start if it cannot listen for this.
+- **Your input wins.** Moving the mouse or typing pauses the agent.
+- **Confirmation before irreversible actions.** Sending, deleting, buying and similar actions need your confirmation in live mode.
+- **No telemetry.** Timing logs stay on your machine under `runs/`. Screenshots go only to the model providers you choose; use a local model if that is not acceptable.
+- **MCP stays local.** `freefall mcp --http` has no authentication, so keep it on a trusted machine. Screen images go to your MCP client as well as your model providers.
+
+Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
+
+## Roadmap
+
+- Native macOS app: menu-bar orb, overlay, onboarding, background input that leaves your pointer alone.
+- MCP server: more tools and remote brains.
+- More providers and decision backends.
+- Published latency benchmarks across models.
+
+## Contributing
+
+Pull requests are welcome. Tests run offline with no network and no real input. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup and the rules that keep this safe to run on people's machines.
+
+```bash
+python -m pytest
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
