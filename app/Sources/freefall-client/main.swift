@@ -1,0 +1,113 @@
+import AppKit
+import FreefallClient
+import FreefallCore
+
+// freefall-client: headless Freefall client. Same stack as the app, no menu-bar UI.
+//
+//   freefall-client connect [--brain URL] [--mode dry-run|background|drive] [--target-app NAME] [--fps 4]
+//               [--text "task"] [--overlay] [--drive-consent] [--once SECONDS]
+//   freefall-client act [--mode ...] [--target-app NAME] LINE...      run lines locally (no brain)
+//   freefall-client ax --app NAME [--depth N]                         print the AX tree
+//   freefall-client locate --app NAME --id IDENT                      element center in frame pixels
+//   freefall-client read --app NAME --id IDENT                        element value or title
+//   freefall-client overlay-demo [--seconds N] [--state all|...]      show the overlay states
+//   freefall-client doctor                                            permissions and displays
+
+struct Args {
+    var positional: [String] = []
+    var options: [String: String] = [:]
+    var flags: Set<String> = []
+
+    init(_ argv: [String]) {
+        var i = 0
+        let flagNames: Set<String> = ["overlay", "drive-consent", "json", "no-capture", "help", "no-ax", "sheet"]
+        while i < argv.count {
+            let a = argv[i]
+            if a.hasPrefix("--") {
+                let key = String(a.dropFirst(2))
+                if let eq = key.firstIndex(of: "=") {
+                    options[String(key[..<eq])] = String(key[key.index(after: eq)...])
+                } else if flagNames.contains(key) {
+                    flags.insert(key)
+                } else if i + 1 < argv.count {
+                    options[key] = argv[i + 1]
+                    i += 1
+                } else {
+                    flags.insert(key)
+                }
+            } else {
+                positional.append(a)
+            }
+            i += 1
+        }
+    }
+
+    func mode(default d: InputMode = .dryRun) -> InputMode {
+        guard let m = options["mode"] else { return d }
+        guard let mode = InputMode(rawValue: m) else { fail("unknown mode '\(m)' (dry-run|background|drive)") }
+        return mode
+    }
+
+    var app: String? { options["app"] ?? options["target-app"] }
+}
+
+let usage = """
+usage: freefall-client <command> [options]
+  connect       stream to a brain and execute its commands
+  act           run command lines locally, no brain
+  ax            print an app's accessibility tree
+  locate        print an element's center in frame pixels
+  read          print an element's value
+  overlay-demo  show the overlay states (companion, bubble, pill, ink)
+  doctor        check permissions and displays
+"""
+
+var argv = Array(CommandLine.arguments.dropFirst())
+guard let sub = argv.first else {
+    print(usage)
+    exit(2)
+}
+argv.removeFirst()
+let args = Args(argv)
+
+switch sub {
+case "ax":
+    guard let app = args.app else { fail("ax needs --app") }
+    Probe.dump(app: app, depth: Int(args.options["depth"] ?? "12") ?? 12)
+case "locate":
+    guard let app = args.app, let id = args.options["id"] else { fail("locate needs --app and --id") }
+    let r = Probe.locate(app: app, id: id)
+    print("\(r.x) \(r.y)")
+case "read":
+    guard let app = args.app, let id = args.options["id"] else { fail("read needs --app and --id") }
+    print(Probe.read(app: app, id: id))
+case "act":
+    if args.positional.isEmpty { fail("act needs at least one command line") }
+    let mode = args.mode()
+    if mode == .drive { fail("act refuses drive mode; use the app with explicit consent") }
+    Probe.act(lines: args.positional, mode: mode, app: args.app, preferAX: !args.flags.contains("no-ax"))
+case "hit":
+    // freefall-client hit --app NAME X Y (frame pixels): what AX sees at a point.
+    guard let app = args.app, args.positional.count == 2, let x = Double(args.positional[0]), let y = Double(args.positional[1]) else {
+        fail("hit needs --app NAME X Y")
+    }
+    let root = AXNode.application(pid: Probe.app(app).processIdentifier)
+    let g = Displays.mapping(for: Displays.main).toGlobal(x, y)
+    let p = CGPoint(x: g.x, y: g.y)
+    print("global \(Probe.fmt(p))")
+    print("hit test: \(root.element(at: p)?.description ?? "nil")")
+    if let n = root.elementOrDeepest(at: p) {
+        print("refined:  \(n.description) actions=\(n.actions) focusSettable=\(n.isSettable(kAXFocusedAttribute))")
+    }
+case "doctor":
+    Doctor.run()
+case "connect":
+    Connect.run(args)
+case "overlay-demo":
+    OverlayDemo.run(args)
+case "-h", "--help", "help":
+    print(usage)
+default:
+    print(usage)
+    exit(2)
+}

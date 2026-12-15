@@ -39,8 +39,7 @@ flowchart LR
 
 ## Features
 
-Available now:
-
+- **Native macOS app.** A menu-bar app with push to talk (hold ⌃Space), an on-screen companion that shows where it is about to act, and three input modes: Dry-run, Background (works inside another app while your pointer stays put) and Drive. See [The macOS app](#the-macos-app).
 - **Any model.** One `vendor:model` string picks the planner: OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio, vLLM or any OpenAI-compatible server. No vendor SDKs; every adapter is a thin HTTP client.
 - **Continuous screen.** ScreenCaptureKit capture that only sends changed frames, downscaled and timestamped. Retina and multi-display aware. Hide any app from capture with `--exclude-app <bundle id>`.
 - **Voice in.** Live microphone or a WAV file. Partial transcripts are checked while you speak, and the agent starts as soon as the request is complete.
@@ -49,12 +48,8 @@ Available now:
 - **Realtime and computer-use models.** OpenAI Realtime, Gemini Live and Gemini Computer Use are supported providers.
 - **Six clocks.** Every action logs observation, transport, inference, dispatch, app response and feedback time to local JSONL. `freefall replay` prints the table; `freefall bench` measures capture and provider latency.
 - **MCP server.** `freefall mcp` lets other agents (Claude Code, Codex, Cursor) watch the screen, start tasks and send commands through the same safety gate. See [Use it from other agents](#use-it-from-other-agents-mcp).
-- **Brain server.** `freefall serve` runs the planner, decision model, safety gate and task list behind a local WebSocket, so a native client can stream frames and audio to it.
+- **Brain server.** `freefall serve` runs the planner, decision model, safety gate and task list behind a local WebSocket. The macOS app streams frames and audio to it.
 - **Safe by default.** Dry-run unless you pass `--live`. See [Safety](#safety).
-
-Landing next:
-
-- **Native macOS app.** Menu-bar app with an on-screen overlay and background input that leaves your pointer alone, built on the same brain.
 
 ## Quickstart
 
@@ -97,6 +92,80 @@ freefall run --voice-file hello.wav --provider gemini:gemini-3.1-flash-lite
 freefall replay runs/                                                  # timing table of the last run
 ```
 
+## The macOS app
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-app-popover-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/freefall-app-popover-light.png">
+    <img src="assets/freefall-app-popover-light.png" alt="The Freefall menu-bar popover: a field to ask Freefall to do something with a Control-Space hint, the Dry-run, Background and Drive mode switch, and a running task, Search for Jev, with its finished steps, a Press Search step waiting 3 seconds, and a Stop button." width="360">
+  </picture>
+  <img src="assets/freefall-app-onboarding-light.png" alt="Freefall onboarding, step 2 of 4: Let Freefall see your screen, with an Open System Settings button." width="440">
+</p>
+
+Freefall for Mac is a menu-bar app in `app/` (Swift, macOS 14 or later). It captures the screen, streams it with your voice to the Freefall brain, and runs the brain's commands. Build it with the Command Line Tools; Xcode is not needed.
+
+```bash
+cd app && ./scripts/bundle.sh        # builds app/build/Freefall.app, ad-hoc signed
+```
+
+Start the brain with your keys in its environment, then open the app:
+
+```bash
+freefall serve --provider openrouter:anthropic/claude-haiku-5.5 --decider openai:gpt-6-luna
+open app/build/Freefall.app
+```
+
+The app connects to `ws://127.0.0.1:8765/v1/session` by default (change it in Settings). Hold ⌃Space to talk, or type in the popover. API keys entered in Settings are stored in your login Keychain, never in files.
+
+**Permissions.** Onboarding walks you through each one and opens the right System Settings page.
+
+| Permission | Why |
+|---|---|
+| Screen Recording | frames for the model |
+| Accessibility | pressing buttons, focusing fields and inserting text; posting input; noticing when you touch the mouse or keyboard |
+| Microphone | push to talk, open only while ⌃Space is held |
+| Input Monitoring | only if macOS refuses the listen-only input tap without it |
+
+**Three modes.** Pick one in the popover.
+
+<p align="center">
+  <img src="assets/freefall-feature-modes.png" alt="Three modes. Dry-run shows what it would do and clicks nothing. Background works inside the target app and your pointer never moves. Drive uses your real mouse and keyboard, and you move to take over. Esc twice stops everything.">
+</p>
+
+| Mode | What it does | Your pointer | When you touch the mouse or keyboard |
+|---|---|---|---|
+| Dry-run | Plans the input and shows the companion at the target. Posts nothing. | untouched | the current command stops |
+| Background (app default) | Acts inside the target app through Accessibility (press, focus, insert text), else sends input to that app only. Another app can stay in front. | never moves | nothing: keep working in other apps |
+| Drive | Uses the real mouse and keyboard, like a person. Needs "Allow Drive mode" in Settings. | moves | you take over: the command stops and held keys and buttons are released |
+
+In every mode, **Esc twice** within one second stops everything. Actions that need your confirmation show a countdown pill with Cancel and Now:
+
+<p align="center">
+  <img src="assets/freefall-app-confirm-light.png" alt="A confirmation pill over a Directory window: Press Search in 30 seconds, with Cancel and Now buttons, while the paused Freefall companion waits on the Search button." width="600">
+</p>
+
+The companion shows what Freefall is doing at a glance:
+
+<p align="center">
+  <img src="assets/freefall-app-states-dark.png" alt="The Freefall companion in seven states: Idle follows your cursor, Listening shows rings that follow your voice, Thinking shimmers, Working flies and leaves a trail, Paused is amber and still, Error shakes once with a plain message, Done has landed and verified.">
+</p>
+
+Background mode is tested end to end against `FixtureApp`, a small test app in the package: Freefall typed into its search field and pressed Search, the result label read back "Results for Jev" through Accessibility, and the frontmost app stayed the same.
+
+For scripts and CI there is a headless client with the same stack and no UI:
+
+```bash
+app/build/freefall-client doctor           # permissions, displays, keyboard layout
+app/build/freefall-client connect --brain ws://127.0.0.1:8765 --mode background --target-app FixtureApp
+```
+
+Swift tests run offline (no capture, no microphone, no posted input):
+
+```bash
+cd app && ./scripts/test.sh                # use this rather than plain `swift test` with only the Command Line Tools
+```
+
 ## Use it from other agents (MCP)
 
 `freefall mcp` is an MCP server over stdio (or streamable HTTP with `--http 127.0.0.1:8766`). Put your provider keys in the environment the server starts in. If a client cannot find `freefall`, use the full path from `command -v freefall`.
@@ -133,7 +202,7 @@ Tools:
 | `freefall_stop` | Stop the planner and cancel pending commands |
 | `freefall_set_mode` | Switch between `dry-run`, `background` and `drive` while idle |
 
-Until the native app lands, the MCP server captures the screen itself and runs in dry-run only: it returns the commands it would run, and injects nothing.
+Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. With no app connected, it captures the screen itself and runs in dry-run only.
 
 ## Use any model
 
@@ -191,9 +260,9 @@ Coordinates are screenshot pixels; the executor maps them to screen points.
 
 Freefall can see your screen and, in live mode, use your mouse and keyboard. It is built so you stay in charge:
 
-- **Dry-run is the default.** Nothing is injected unless you pass `--live` and confirm.
+- **Dry-run is the CLI default.** Nothing is injected unless you pass `--live` and confirm. In the app you pick the mode, and Drive mode needs its own opt-in in Settings.
 - **Esc twice stops everything.** Press it twice within one second; held keys are released. Live mode refuses to start if it cannot listen for this.
-- **Your input wins.** Moving the mouse or typing pauses the agent.
+- **Your input wins.** In the CLI and in the app's Drive and Dry-run modes, moving the mouse or typing stops the agent. In Background mode you keep working in other apps while it acts, and Esc twice still stops it.
 - **Confirmation before irreversible actions.** Sending, deleting, buying and similar actions need your confirmation in live mode.
 - **No telemetry.** Timing logs stay on your machine under `runs/`. Screenshots go only to the model providers you choose; use a local model if that is not acceptable.
 - **MCP stays local.** `freefall mcp --http` has no authentication, so keep it on a trusted machine. Screen images go to your MCP client as well as your model providers.
@@ -202,7 +271,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 ## Roadmap
 
-- Native macOS app: menu-bar orb, overlay, onboarding, background input that leaves your pointer alone.
+- Signed and notarized app downloads, so you do not need to build the app yourself.
 - MCP server: more tools and remote brains.
 - More providers and decision backends.
 - Published latency benchmarks across models.

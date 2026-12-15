@@ -1,0 +1,268 @@
+import AppKit
+import ApplicationServices
+import Foundation
+import FreefallCore
+
+/// What happened when one command ran.
+public struct ExecOutcome: Sendable {
+    public var ok: Bool
+    public var error: String?
+    /// How it was done: "ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events",
+    /// "hid-events", "dry-run", "virtual", "noop".
+    public var via: String
+    /// Session-clock time when the OS event (or AX call) was issued.
+    public var postedAt: Double?
+    /// AX read-back and other facts for `computer.command.results.observed`.
+    public var observed: [String: String]
+    /// The OS events this command maps to (always filled, also in dry-run).
+    public var planned: [OSEvent]
+    /// Global point the companion should fly to, if any.
+    public var cursor: CGPoint?
+
+    public init(ok: Bool, error: String? = nil, via: String, postedAt: Double? = nil, observed: [String: String] = [:],
+                planned: [OSEvent] = [], cursor: CGPoint? = nil)
+    {
+        self.ok = ok
+        self.error = error
+        self.via = via
+        self.postedAt = postedAt
+        self.observed = observed
+        self.planned = planned
+        self.cursor = cursor
+    }
+
+    public var observedJSON: JSONValue {
+        var o: [String: JSONValue] = ["via": .string(via)]
+        for (k, v) in observed { o[k] = .string(v) }
+        return .object(o)
+    }
+}
+
+/// Runs parsed commands in one of three modes.
+///
+/// * dry-run: plans OS events, posts nothing.
+/// * background: AX first (press, focus, insert text, confirm), else
+///   `CGEventPostToPid` to the target app; the real pointer never moves.
+/// * drive: real `CGEventPost` to the HID stream (moves the pointer).
+///
+/// Tracks held keys and buttons and releases them on stop, NACK or crash.
+/// Every posted event carries `Freefall.eventTag`.
+public final class Executor {
+    public var mode: InputMode
+    /// App name or bundle id to aim background input at; nil = the app under the point.
+    public var targetApp: String?
+    public let poster: EventPoster
+    public let clock: SessionClock
+    public private(set) var held = HeldState()
+    /// Our own pid, never targeted.
+    let ownPID = ProcessInfo.processInfo.processIdentifier
+    /// Where the last pid-targeted command went (keyboard follows the last click).
+    public private(set) var lastPID: pid_t?
+    /// Background mode tries AX before events. Off = always CGEventPostToPid.
+    public var preferAX = true
+    /// OS events actually posted (not planned), for proofs and tests.
+    public private(set) var postedCount = 0
+    /// Element focused by the last background click, used by `type`.
+    var lastFocused: AXNode?
+
+    public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
+        self.mode = mode
+        self.targetApp = targetApp
+        self.poster = poster ?? (mode == .dryRun ? RecordingPoster() : CGEventPoster())
+        self.clock = clock
+    }
+
+    public var inputBackend: String {
+        switch mode {
+        case .dryRun: return "none"
+        case .background: return "ax+pid"
+        case .drive: return "cgevent"
+        }
+    }
+
+    // MARK: - Target resolution
+
+    public func targetPID(at point: CGPoint?) -> pid_t? {
+        if let name = targetApp {
+            return Apps.find(name)?.processIdentifier
+        }
+        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
+        if let last = lastPID { return last }
+        if let f = Apps.frontmost?.processIdentifier, f != ownPID { return f }
+        return nil
+    }
+
+    // MARK: - Execute
+
+    public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
+        var planHeld = held
+        let planned: [OSEvent]
+        do {
+            planned = try EventPlanner.plan(cmd, mapping: mapping, held: &planHeld)
+        } catch {
+            return ExecOutcome(ok: false, error: "no_frame_mapping", via: "none")
+        }
+        let cursor: CGPoint? = cmd.point.flatMap { p in
+            mapping.map { m in let g = m.toGlobal(Double(p.x), Double(p.y)); return CGPoint(x: g.x, y: g.y) }
+        }
+        switch mode {
+        case .dryRun:
+            held = planHeld
+            for e in planned { try? poster.post(e, to: .system) }
+            return ExecOutcome(ok: true, via: cmd.isMutating || cursor != nil ? "dry-run" : "noop", postedAt: clock.now(),
+                               planned: planned, cursor: cursor)
+        case .drive:
+            held = planHeld
+            let t = clock.now()
+            do {
+                for e in planned {
+                    try poster.post(e, to: .system)
+                    if e.kind != .sleep { postedCount += 1 }
+                }
+            } catch {
+                return ExecOutcome(ok: false, error: "\(error)", via: "hid-events", planned: planned, cursor: cursor)
+            }
+            return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "hid-events", postedAt: t, planned: planned, cursor: cursor)
+        case .background:
+            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor)
+        }
+    }
+
+    func postAll(_ evs: [OSEvent], pid: pid_t) throws {
+        for e in evs {
+            try poster.post(e, to: .process(pid))
+            if e.kind != .sleep { postedCount += 1 }
+        }
+    }
+
+    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?) -> ExecOutcome {
+        func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
+
+        switch cmd {
+        case .say, .done, .note, .taskAdd, .taskActivate, .taskDone:
+            return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), planned: planned)
+        case .wait(let ms):
+            usleep(useconds_t(max(0, ms)) * 1000)
+            return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), planned: planned)
+        case .inspect:
+            guard let p = cursor, let pid = targetPID(at: p) else { return fail("no_target_app") }
+            let node = AXNode.application(pid: pid).element(at: p)
+            return ExecOutcome(ok: true, via: "ax-read", postedAt: clock.now(), observed: node?.summary ?? [:], planned: planned, cursor: cursor)
+        default:
+            break
+        }
+
+        guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
+        lastPID = pid
+        let app = AXNode.application(pid: pid)
+
+        // AX first.
+        switch preferAX ? cmd : .wait(ms: 0) {
+        case .click(_, _, let button, let count) where button == .left && count == 1:
+            if let p = cursor, let hit = app.elementOrDeepest(at: p) {
+                if let out = axClick(hit, planned: planned, cursor: p) { return out }
+            }
+        case .type(let text):
+            if let out = axType(text, app: app, planned: planned) { return out }
+        case .press(let keys) where keys.count == 1:
+            if let out = axPress(keys[0], app: app, planned: planned) { return out }
+        default:
+            break
+        }
+
+        // Fallback: events to the process; the real pointer stays put.
+        held = planHeld
+        let t = clock.now()
+        do {
+            try postAll(planned, pid: pid)
+        } catch {
+            return fail("\(error)")
+        }
+        var observed: [String: String] = ["pid": String(pid)]
+        if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
+        return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
+    }
+
+    /// Press a button-like element, or focus a text element.
+    func axClick(_ hit: AXNode, planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
+        var node: AXNode? = hit
+        for _ in 0..<4 {
+            guard let n = node else { break }
+            if n.isText {
+                let t = clock.now()
+                guard n.set(kAXFocusedAttribute, kCFBooleanTrue) else { return nil }
+                lastFocused = n
+                var obs = n.summary
+                obs["focused"] = String(AXNode.application(pid: n.pid).focused.map { CFEqual($0.element, n.element) } ?? false)
+                return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: obs, planned: planned, cursor: cursor)
+            }
+            if AXNode.pressRoles.contains(n.role), n.actions.contains(kAXPressAction) {
+                let t = clock.now()
+                guard n.perform(kAXPressAction) else { return nil }
+                return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: n.summary, planned: planned, cursor: cursor)
+            }
+            node = n.parent
+        }
+        return nil
+    }
+
+    /// Insert text into the focused text element of the app.
+    func axType(_ text: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
+        let candidates = [app.focused, lastFocused].compactMap { $0 }.filter { $0.isText && $0.pid == app.pid }
+        guard let field = candidates.first else { return nil }
+        let before = field.value ?? ""
+        let t = clock.now()
+        // 1) Replace the selection (inserts at the caret, like typing).
+        if field.isSettable(kAXSelectedTextAttribute), field.set(kAXSelectedTextAttribute, text as CFString) {
+            let after = field.value ?? ""
+            if after != before, after.contains(text) {
+                var obs = field.summary
+                obs["value"] = after
+                return ExecOutcome(ok: true, via: "ax-insert", postedAt: t, observed: obs, planned: planned)
+            }
+        }
+        // 2) Set the whole value.
+        if field.isSettable(kAXValueAttribute), field.set(kAXValueAttribute, (before + text) as CFString) {
+            let after = field.value ?? ""
+            if after == before + text {
+                var obs = field.summary
+                obs["value"] = after
+                return ExecOutcome(ok: true, via: "ax-value", postedAt: clock.now(), observed: obs, planned: planned)
+            }
+        }
+        return nil
+    }
+
+    /// Return confirms and Escape cancels the focused element when it supports it.
+    func axPress(_ key: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
+        guard let f = app.focused else { return nil }
+        let action: String
+        switch key {
+        case "return": action = kAXConfirmAction
+        case "escape": action = kAXCancelAction
+        default: return nil
+        }
+        guard f.actions.contains(action) else { return nil }
+        let t = clock.now()
+        guard f.perform(action) else { return nil }
+        return ExecOutcome(ok: true, via: "ax-confirm", postedAt: t, observed: f.summary, planned: planned)
+    }
+
+    // MARK: - Stop
+
+    /// Release every held key and button. Returns the names released
+    /// (for `computer.input.nack.released`).
+    @discardableResult
+    public func releaseAll() -> [String] {
+        let names = held.names
+        guard !names.isEmpty else { return [] }
+        let evs = EventPlanner.releaseAll(&held)
+        switch mode {
+        case .dryRun: break
+        case .drive: for e in evs { try? poster.post(e, to: .system) }
+        case .background:
+            if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
+        }
+        return names
+    }
+}
