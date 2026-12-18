@@ -5,6 +5,10 @@ replace the app's choice, which decides the company the app names to the
 user. A 404 names the model and the setting it came from."""
 
 import asyncio
+import os
+import sys
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -83,6 +87,35 @@ def test_serve_prints_which_model_it_uses(tmp_path, monkeypatch, capsys):
     assert "note: planner ollama:Qwen3-VL-4B-Instruct-MLX-4bit from your config file" in out
     assert "serving ollama:Qwen3-VL-4B-Instruct-MLX-4bit" in out
     assert cmd_serve is args.func
+
+
+def test_windows_launcher_reads_saved_choices_without_overriding_process_env(monkeypatch):
+    from freefall import cli
+
+    entries = {
+        "FREEFALL_PROVIDER": ("ollama:fixture", 1),
+        "FREEFALL_DECIDER": ("local", 1),
+        "FREEFALL_STT": ("%FIXTURE_MODEL%", 2),
+    }
+    queries = []
+
+    def query(key, name):
+        queries.append(name)
+        return entries[name]
+
+    registry = SimpleNamespace(
+        HKEY_CURRENT_USER=1, REG_EXPAND_SZ=2,
+        OpenKey=lambda key, name: nullcontext(None),
+        QueryValueEx=query, ExpandEnvironmentStrings=lambda value: "parakeet:v3",
+    )
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setenv("FREEFALL_PROVIDER", "fake:explicit")
+    cli._windows_brain_environment()
+    assert queries == ["FREEFALL_DECIDER", "FREEFALL_STT"]
+    assert os.environ["FREEFALL_PROVIDER"] == "fake:explicit"
+    assert os.environ["FREEFALL_DECIDER"] == "local"
+    assert os.environ["FREEFALL_STT"] == "parakeet:v3"
 
 
 def test_a_404_names_the_model_and_where_it_is_set(monkeypatch):

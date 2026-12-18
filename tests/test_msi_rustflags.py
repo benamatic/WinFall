@@ -38,10 +38,22 @@ def test_msi_restores_rustflags(tmp_path, original, outcome):
         @{ reason = 'compiler-artifact'; target = @{ name = 'freefall-windows' }; executable = $exe } |
             ConvertTo-Json -Compress
     }
+
+    # The later build phases need a PE import check and the WPF publish.
+    # Stand-ins keep both local and deterministic, and stop before downloads.
+    function fixture-python { $global:LASTEXITCODE = 0 }
+    function dotnet {
+        if ($args[0] -eq 'publish') {
+            $output = $args[$args.IndexOf('--output') + 1]
+            [IO.Directory]::CreateDirectory($output) | Out-Null
+            [IO.File]::WriteAllText((Join-Path $output 'WinFall.WindowsShell.exe'), 'shell fixture')
+        } elseif ($args[0] -ne 'clean') { throw "unexpected dotnet action $($args[0])" }
+        $global:LASTEXITCODE = 0
+    }
     function Invoke-WebRequest { throw 'stopped before download' }
     $expected = @{ success = 'stopped before download'; failure = 'cargo build failed'; throw = 'cannot start cargo' }
     try {
-        & .\clients\windows\packaging\build-msi.ps1 -PythonUrl offline -PythonSha256 ('0' * 64)
+        & .\clients\windows\packaging\build-msi.ps1 -HostPython fixture-python
     } catch {
         if ($_.Exception.Message -ne $expected[$env:CARGO_OUTCOME]) { throw }
         if ($observed -notlike '*--remap-path-prefix=*=freefall*--remap-path-prefix=*=cargo*') {

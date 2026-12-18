@@ -29,20 +29,20 @@
   that boundary instead of pretending that a rejected install is a rollback.
 
 .EXAMPLE
-  pwsh clients/windows/packaging/check-msi.ps1 -Msi .\out\Freefall-0.3.0-x64.msi -Action Preflight
+  pwsh clients/windows/packaging/check-msi.ps1 -Msi .\out\WinFall-0.3.0-x64.msi -Action Preflight
 
 .EXAMPLE
-  pwsh -File clients/windows/packaging/check-msi.ps1 -Msi .\out\Freefall-0.3.0-x64.msi
+  pwsh -File clients/windows/packaging/check-msi.ps1 -Msi .\out\WinFall-0.3.0-x64.msi
 
 .EXAMPLE
   pwsh -File clients/windows/packaging/check-msi.ps1 -Action Upgrade `
-    -PreviousMsi .\out\Freefall-0.2.0-x64.msi `
-    -Msi .\out\Freefall-0.3.0-x64.msi
+    -PreviousMsi .\out\WinFall-0.2.0-x64.msi `
+    -Msi .\out\WinFall-0.3.0-x64.msi
 
 .EXAMPLE
   pwsh -File clients/windows/packaging/check-msi.ps1 -Action RollbackTest `
-    -PreviousMsi .\out\Freefall-0.2.0-x64.msi `
-    -Msi .\out\Freefall-0.3.0-x64.msi
+    -PreviousMsi .\out\WinFall-0.2.0-x64.msi `
+    -Msi .\out\WinFall-0.3.0-x64.msi
 #>
 param(
   [Parameter(Mandatory = $true)] [string] $Msi,

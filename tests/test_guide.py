@@ -241,12 +241,12 @@ def test_point_snaps_to_the_smallest_element_under_it():
 def test_wire_sink_refuses_acting_lines_in_guide_even_without_the_brain():
     class S:
         mode, local = "guide", False
+        clock = SessionClock()
 
         def scripted_ok(self, mode):
             return True
 
-    sink = WireSink.__new__(WireSink)
-    sink.s, sink.scripted = S(), False
+    sink = WireSink(S())
     for line in ACTING[:-1]:  # the pointer lane line never reaches a sink
         cmd = parse_line(line, width=W, height=H, elements=table(FIELD))
         res = asyncio.run(sink.execute(cmd, None))

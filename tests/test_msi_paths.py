@@ -34,10 +34,22 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
         @{ reason = 'compiler-artifact'; target = @{ name = 'freefall-windows' }; executable = $exe } |
             ConvertTo-Json -Compress
     }
+
+    # The later build phases need a PE import check and the WPF publish.
+    # Stand-ins keep both local and deterministic, and stop before downloads.
+    function fixture-python { $global:LASTEXITCODE = 0 }
+    function dotnet {
+        if ($args[0] -eq 'publish') {
+            $output = $args[$args.IndexOf('--output') + 1]
+            [IO.Directory]::CreateDirectory($output) | Out-Null
+            [IO.File]::WriteAllText((Join-Path $output 'WinFall.WindowsShell.exe'), 'shell fixture')
+        } elseif ($args[0] -ne 'clean') { throw "unexpected dotnet action $($args[0])" }
+        $global:LASTEXITCODE = 0
+    }
     function Invoke-WebRequest { throw 'stopped before download' }
     try {
         $script = Join-Path $env:CHECKOUT 'clients\windows\packaging\build-msi.ps1'
-        & $script -PythonUrl offline -PythonSha256 ('0' * 64)
+        & $script -HostPython fixture-python
     } catch {
         if ($_.Exception.Message -ne 'stopped before download') { throw }
         exit 0
@@ -53,3 +65,4 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     )
     assert not stale.exists()
     assert (stage / "bin" / exe.name).read_bytes() == b"fixture"
+    assert (stage / "bin" / "WinFall.WindowsShell.exe").read_text() == "shell fixture"

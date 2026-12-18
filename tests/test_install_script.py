@@ -26,6 +26,25 @@ DMG = "Freefall-macOS.dmg"
 APPIMAGE = "Freefall-linux-x86_64.AppImage"
 
 
+def installer_shell() -> str:
+    shell = shutil.which("sh")
+    if not shell and sys.platform == "win32":
+        # Git for Windows supplies a POSIX shell even when only its cmd
+        # directory is on PATH. Use it without invoking WSL or an installer.
+        git = shutil.which("git")
+        if git:
+            candidate = Path(git).parents[1] / "bin" / "sh.exe"
+            if candidate.is_file():
+                shell = str(candidate)
+    if not shell:
+        pytest.skip("needs a POSIX sh (including Git for Windows)")
+    return shell
+
+
+def shell_path(path: Path) -> str:
+    return path.as_posix() if sys.platform == "win32" else str(path)
+
+
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -39,14 +58,16 @@ def run(tmp_path: Path, release: Path, dest: Path, **extra: str) -> subprocess.C
     tmpdir.mkdir(exist_ok=True)
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
-        "HOME": str(tmp_path / "home"),
-        "TMPDIR": str(tmpdir),
+        "HOME": shell_path(tmp_path / "home"),
+        "TMPDIR": shell_path(tmpdir),
         "FREEFALL_RELEASE_URL": release.as_uri(),
-        "FREEFALL_INSTALL_DIR": str(dest),
+        "FREEFALL_INSTALL_DIR": shell_path(dest),
         "FREEFALL_NO_OPEN": "1",
         **extra,
     }
-    return subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
+    if sys.platform == "win32" and "SystemRoot" in os.environ:
+        env["SystemRoot"] = os.environ["SystemRoot"]
+    return subprocess.run([installer_shell(), shell_path(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
 
 
 def leftovers(tmp_path: Path) -> list[Path]:
@@ -235,5 +256,5 @@ def test_unrendered_template_refuses_to_guess_a_repo(tmp_path):
     if "{{REPO_SLUG}}" not in SCRIPT.read_text(encoding="utf-8"):
         pytest.skip("rendered copy")
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "FREEFALL_OS": "Linux"}
-    r = subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
+    r = subprocess.run([installer_shell(), shell_path(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
     assert r.returncode != 0 and "unrendered template" in r.stderr

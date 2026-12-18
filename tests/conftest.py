@@ -89,6 +89,31 @@ def _no_real_speech_models(tmp_path_factory: pytest.TempPathFactory, monkeypatch
 
 
 @pytest.fixture(autouse=True)
+def _no_saved_windows_model_choices(monkeypatch: pytest.MonkeyPatch):
+    """Model tests own their configuration, not the user's Windows launcher.
+
+    The normal fallback reads the HKCU Environment key and copies saved values
+    into the process. Isolate that source and the three corresponding
+    variables so one test cannot seed a later test's planner or speech model.
+    Dedicated fallback tests replace the registry reader with synthetic data.
+    """
+    for name in ("FREEFALL_PROVIDER", "FREEFALL_DECIDER", "FREEFALL_STT"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    if sys.platform == "win32":
+        import winreg
+
+        open_key = winreg.OpenKey
+
+        def isolated_open_key(key, sub_key, *args, **kwargs):
+            if key == winreg.HKEY_CURRENT_USER and sub_key.casefold() == "environment":
+                raise FileNotFoundError("test has no saved launcher preferences")
+            return open_key(key, sub_key, *args, **kwargs)
+
+        monkeypatch.setattr(winreg, "OpenKey", isolated_open_key)
+
+
+@pytest.fixture(autouse=True)
 def _acting_lock_per_test(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
     """A live brain takes the acting lock (safety/acting.py): each test gets
     its own, never the one in the real home folder."""

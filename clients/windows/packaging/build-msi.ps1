@@ -187,48 +187,8 @@ $LockTool = Join-Path $Root "scripts\dmg_brain.py"
 Get-ChildItem env: | Where-Object { $_.Name -like "PIP_*" } | ForEach-Object { Remove-Item -LiteralPath "env:$($_.Name)" }
 $env:PIP_CONFIG_FILE = "nul"  # os.devnull on Windows: pip reads no config file
 $env:PIP_NO_INPUT = "1"
-# The shared checker models the Windows target as base dependencies because it
-# predates the Windows local-stt payload. Keep using its parser/checker/report
-# implementation, but select the already-pinned local-stt extra in memory for
-# this build. Nothing writes pyproject.toml or changes the shared tool.
-function Invoke-WindowsBrainLockCheck {
-  param(
-    [ValidateSet("lock", "report")] [string] $Mode,
-    [string] $ReportPath
-  )
-  $Checker = @'
-import importlib.util
-import json
-import sys
-from pathlib import Path
-
-tool = Path(sys.argv[2]).resolve()
-mode = sys.argv[3]
-spec = importlib.util.spec_from_file_location('freefall_dmg_brain', tool)
-module = importlib.util.module_from_spec(spec)
-assert spec.loader is not None
-spec.loader.exec_module(module)
-entry = module.TARGETS['windows']
-module.TARGETS['windows'] = (entry[0], entry[1], entry[2], ('local-stt', 'voice'), entry[4])
-pins = module.target_pins('windows') | {'pyreadline3': '3.5.6'}
-if mode == 'lock':
-    module.check_lock(module.parse_lock(module.WINDOWS_LOCK.read_text(encoding='utf-8')), pins, module.WINDOWS_LOCK.name)
-    module.log(f'{module.WINDOWS_LOCK.name} matches local-stt Windows pins ({len(pins)} exact pins, each hashed)')
-elif mode == 'report':
-    report = Path(sys.argv[4])
-    rows = module.check_report(json.loads(report.read_text(encoding='utf-8')), pins)
-    module.log(f'pip installed {len(rows)} packages, every one an exact local-stt Windows pin')
-else:
-    raise SystemExit(f'unknown mode: {mode}')
-'@
-  $Runner = "import base64,sys;exec(base64.b64decode(sys.argv[1]))"
-  $Encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Checker))
-  $Arguments = @("-I", "-c", $Runner, $Encoded, $LockTool, $Mode)
-  if ($Mode -eq "report") { $Arguments += $ReportPath }
-  & $HostPython @Arguments
-  if ($LASTEXITCODE -ne 0) { throw "Windows local-stt lock $Mode check failed" }
-}
-Invoke-WindowsBrainLockCheck -Mode "lock"
+& $HostPython -I $LockTool check-lock --target windows
+if ($LASTEXITCODE -ne 0) { throw "Windows local-stt lock check failed" }
 $BuildVenv = Join-Path $Out "build-venv"
 if (Test-Path -LiteralPath $BuildVenv) { Remove-Item -LiteralPath $BuildVenv -Recurse -Force }
 & $HostPython -I -m venv $BuildVenv
@@ -245,7 +205,8 @@ if ($LASTEXITCODE -ne 0) { throw "the locked wheels do not satisfy each other's 
 $Report = Join-Path $Out "pip-report.json"
 & $Pip @Common @Locked --target $SitePackages --report $Report
 if ($LASTEXITCODE -ne 0) { throw "pip could not install the locked wheels" }
-Invoke-WindowsBrainLockCheck -Mode "report" -ReportPath $Report
+& $HostPython -I $LockTool check-report --target windows --report $Report
+if ($LASTEXITCODE -ne 0) { throw "Windows local-stt report check failed" }
 & $Pip @Common --target $SitePackages --no-build-isolation --no-index $Root
 if ($LASTEXITCODE -ne 0) { throw "pip install of the brain failed" }
 Remove-Item -LiteralPath $BuildVenv -Recurse -Force

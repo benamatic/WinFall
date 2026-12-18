@@ -246,3 +246,12 @@ The preceding milestones document historical acceptance at earlier builds. This 
 Development candidate 0.3.19 was built and independently preflighted from frozen local source commit 2e02b69a294e47719685244be0b71d764c28c19a39cc4fe98ad519cde3b26716. The final affected voice suite passed 235 with 12 platform/documentation skips; final independent Rust broad regression recorded 324 harness-reported passes and three manual ignores, plus four actual opt-in native private fixture passes. All 4,746 staged hashes were independently verified, including 115 byte-identical packaged source files and 4,613 unchanged dependency/runtime files. The MSI is 54,648,990 bytes, SHA-256 C1F0DC42627C60E89EA5B5CEC3D7677F8045ECF543CDFC7D18D5430BD5292C5F. No installation or production signing was performed.
 
 Full upstream Python collection (before the final narrow intent fix): 4,967 passed, 117 skipped, 62 failed. Of 62 failures, 59 independently reproduced on the immutable 54a34ed baseline; two provider-configuration tests passed isolated on both baseline and final source, and an unchanged gate timing test passed isolated on both builds. The full collection is not green. Final changed intent/voice cases were independently rerun in a fresh process after the correction. No new persistent product regression was identified.
+
+### Follow-up: full Python regression green
+
+- [x] Corrected the full suite's configuration isolation, platform-specific test contracts, actual opt-in memory-log privacy check, Guide sink fixture initialization, Quartz parity host and Windows runtime prompt expectations, and CLI transcription cancellation.
+- [x] Unified Windows dependency lock and pip report validation with the shared checker, including the already-locked local-stt/voice dependency pins. Preserved signer, runtime import, staging and installer checks.
+- [x] Ran every collected Python test using a clean pinned Python 3.13 environment and Git for Windows sh for local installer-script fixtures. Independent result: 5,038 passed, 117 existing skips, zero failures in 644.51 seconds. The original adversarial regex timing guard passed without alteration.
+- [x] Verified original test coverage retained, with one additional registry fallback case and the Start Menu staging test expanded to cover the native client, WPF shell and cmd launchers.
+
+This is a later local source validation. The previously built 0.3.19 MSI remains preserved and has not been rebuilt from these changes. Physical device/app acceptance remains open. No source was pushed or release published.

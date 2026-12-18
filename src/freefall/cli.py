@@ -2374,10 +2374,8 @@ async def _voice_listen_async(args, *, initial_streaming: bool = False) -> int:
                         continue
                     _voice_listen_event("transcribing", status="Transcribing speech locally...")
                     try:
-                        text = await asyncio.wait_for(
-                            transcription.transcribe(boundary.pcm, rate),
-                            timeout=args.transcription_timeout_s,
-                        )
+                        async with asyncio.timeout(args.transcription_timeout_s):
+                            text = await transcription.transcribe(boundary.pcm, rate)
                     except Exception as exc:  # noqa: BLE001 - keep JSONL machine-readable
                         _voice_listen_event("error", error=f"transcription failed: {exc}")
                         continue

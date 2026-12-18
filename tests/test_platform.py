@@ -11,7 +11,7 @@ from brain_host import as_brain_host
 from ws_test_server import socket_dir, ws_connection
 
 from freefall import instant, platforms
-from freefall.brain.prompt import SYSTEM_PROMPT, GUIDE_PROMPT, system_prompt
+from freefall.brain.prompt import SYSTEM_PROMPT, GUIDE_PROMPT, _platform_prompt, system_prompt
 from freefall.commands import parse_line
 from freefall.config import Config
 from freefall.safety.gate import SafetyGate
@@ -46,7 +46,9 @@ def test_macos_prompt_and_the_fallback_to_the_brains_own_os(monkeypatch):
     assert system_prompt() == mac
     monkeypatch.setattr(platforms, "sys", SimpleNamespace(platform="win32"))
     assert system_prompt() == system_prompt(platform="windows")
-    assert SYSTEM_PROMPT in (mac, system_prompt(platform="windows"))
+    # SYSTEM_PROMPT is the import-time base template. Windows adds wheel guidance at runtime.
+    assert SYSTEM_PROMPT in (mac, _platform_prompt("windows"))
+    assert "complete wheel detents" in system_prompt(platform="windows")
     # The norm1000 rewrite still applies on top.
     assert "0-1000 grid" in system_prompt("norm1000", platform="windows")
 

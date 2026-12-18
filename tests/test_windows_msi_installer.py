@@ -40,7 +40,7 @@ def test_the_package_keeps_its_identity():
     pkg = wxs().find(f"{W}Package")
     # The same upgrade code, so a new MSI upgrades the v0.2.0 one in place.
     assert pkg.get("UpgradeCode") == "8CE23E8A-4ACA-422D-93C7-FC73103F1D20"
-    assert pkg.get("Scope") == "perMachine" and pkg.get("Name") == pkg.get("Manufacturer") == "Freefall"
+    assert pkg.get("Scope") == "perMachine" and pkg.get("Name") == pkg.get("Manufacturer") == "WinFall"
     assert pkg.find(f"{W}MajorUpgrade") is not None
 
 
@@ -49,9 +49,12 @@ def test_a_start_menu_entry_runs_the_launcher():
     menu = [d for d in pkg.findall(f"{W}StandardDirectory") if d.get("Id") == "ProgramMenuFolder"]
     assert len(menu) == 1
     (comp,) = menu[0].findall(f"{W}Component")
-    (link,) = comp.findall(f"{W}Shortcut")
-    assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]freefall.cmd"
-    assert link.get("WorkingDirectory") == "INSTALLFOLDER"
+    links = comp.findall(f"{W}Shortcut")
+    assert {(link.get("Name"), link.get("Target")) for link in links} == {
+        ("WinFall", "[INSTALLFOLDER]freefall.cmd"),
+        ("WinFall Shell", "[INSTALLFOLDER]bin\\WinFall.WindowsShell.exe"),
+    }
+    assert len(links) == 2 and all(link.get("WorkingDirectory") == "INSTALLFOLDER" for link in links)
     key = comp.find(f"{W}RegistryValue")
     assert key.get("KeyPath") == "yes" and key.get("Root") == "HKCU"  # ICE43
     feature = pkg.find(f"{W}Feature")
@@ -150,15 +153,18 @@ def test_freefall_wxs_defines_nothing_wixui_minimal_defines():
 def test_the_build_pins_the_ui_extension_and_passes_the_license():
     assert '$UiExt = "WixToolset.UI.wixext/$WixVersion"' in SCRIPT
     assert "& $Wix extension add $UiExt" in SCRIPT and "-ext $UiExt" in SCRIPT
-    assert '-d "LicenseRtf=$LicenseRtf"' in SCRIPT
+    assert "-d \"LicenseRtf=$(Join-Path $ShortRoot 'license.rtf')\"" in SCRIPT
     assert "{\\rtf1\\ansi" in SCRIPT and ".Replace('{', '\\{').Replace('}', '\\}')" in SCRIPT
 
 
-def test_no_new_program_ships_for_the_start_menu():
-    # The only program the build copies in is the client; cmd.exe runs the launchers.
+def test_client_shell_and_cmd_launchers_are_staged_for_the_start_menu():
+    # The native client and published WPF shell ship beside the cmd launchers.
     copied = re.findall(r"Copy-Item -LiteralPath \(Join-Path [^)]*\"([^\"]+\.exe)\"\)", SCRIPT)
     assert copied == ["clients\\target\\release\\freefall-windows.exe"]
-    assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
+    assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd", "bin\\winfall-mcp.cmd"))' in SCRIPT
+    assert '& dotnet publish $ShellProject' in SCRIPT
+    assert '$ShellBinary = Join-Path $ShellPublish "WinFall.WindowsShell.exe"' in SCRIPT
+    assert 'Get-ChildItem -LiteralPath $ShellPublish -Force | Copy-Item' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
 
 
@@ -186,14 +192,14 @@ def test_freefall_brain_cmd_works_by_name_from_path():
         "& where.exe $Name",
         '@("freefall-brain.cmd", "freefall-windows.exe")',
         'cmd.exe /d /c "freefall-brain.cmd --help"',
-        "$env:Path = $OldPath",
+        "$env:Path = $oldPath",
         # Public #1131: bin\ is on the machine PATH and gone after uninstall;
         # by name, from a folder with no launcher, the installed copy answers.
         "machine PATH is missing $BinDir",
-        "machine PATH still has $BinDir after uninstall",
+        "machine PATH still has $binDir after uninstall",
         "Push-Location -LiteralPath $env:TEMP",
         "Pop-Location",
-        "$Want = Join-Path $BinDir $Name",
+        "$want = Join-Path $BinDir $Name",
     ):
         assert needle in CHECK, needle
 
@@ -321,14 +327,16 @@ def test_ci_and_release_install_check_and_remove_the_msi():
         job = re.search(r"(?ms)^  msi:\n(.*?)(?=^  [\w-]+:\n|\Z)", text).group(1)
         assert job.index("build-msi.ps1") < job.index("check-msi.ps1"), name
     for needle in (
-        'DisplayName -ceq "Freefall"',
-        "Start Menu\\Programs\\Freefall.lnk",
+        'DisplayName -ceq "WinFall"',
+        "Start Menu\\Programs\\WinFall.lnk",
+        "Start Menu\\Programs\\WinFall Shell.lnk",
         'Join-Path $InstallDir "freefall.cmd"',
         "/qn",
         "/l*v",
         "-notin @(0, 3010, 1641)",
-        "still lists Freefall after uninstall",
-        "is still there after uninstall",
+        "still lists WinFall after uninstall",
+        "the Start menu entry is still there after uninstall",
+        "the WPF shell Start menu entry is still there after uninstall",
         "import freefall.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities",
     ):
         assert needle in CHECK, needle
