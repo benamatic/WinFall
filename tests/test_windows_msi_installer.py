@@ -12,6 +12,7 @@ the MSI is built and installed on Windows in CI.
 
 import os
 import re
+import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -71,6 +72,28 @@ def test_the_installer_has_pages_and_says_where_freefall_went():
     assert last.get("Sequence") == "ui" and last.get("After") == "CostFinalize"
     assert "[INSTALLFOLDER]" in last.get("Value") and "Start menu" in last.get("Value")
     assert len(last.get("Value")) <= 120, "the last page has room for about three short lines"
+
+
+def test_installer_dialog_embeds_custom_art_without_obscuring_text():
+    pkg = wxs().find(f"{W}Package")
+    variables = {v.get("Id"): v.get("Value") for v in pkg.findall(f"{W}WixVariable")}
+    assert variables["WixUIDialogBmp"] == "$(var.DialogBitmap)"
+    assert 'Copy-Item -LiteralPath (Join-Path $Here "WinFallDialog.bmp")' in SCRIPT
+    assert '-d "DialogBitmap=$(Join-Path $ShortRoot \'winfall-dialog.bmp\')"' in SCRIPT
+
+    # WiX's full dialog image reserves the right 329 pixels for setup text.
+    bmp = (PKG / "WinFallDialog.bmp").read_bytes()
+    assert bmp[:2] == b"BM"
+    pixel_offset = struct.unpack_from("<I", bmp, 10)[0]
+    width, height, planes, bits, compression = struct.unpack_from("<iiHHI", bmp, 18)
+    assert (width, height, planes, bits, compression) == (493, 312, 1, 24, 0)
+    row_stride = (width * 3 + 3) & ~3
+    assert len(bmp) == pixel_offset + row_stride * height
+    for row in range(height):
+        start = pixel_offset + row * row_stride + 164 * 3
+        assert bmp[start : start + (width - 164) * 3] == b"\xff" * ((width - 164) * 3)
+    assert any(bmp[pixel_offset + row * row_stride : pixel_offset + row * row_stride + 164 * 3]
+               != b"\xff" * (164 * 3) for row in range(height))
 
 
 def test_apps_and_features_lists_it_with_links_and_no_modify():

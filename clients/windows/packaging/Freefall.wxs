@@ -2,7 +2,7 @@
   Freefall for Windows: the client binary and the bundled brain (python.org's
   signed embeddable CPython with the brain and its pinned dependencies). WiX
   Toolset 5 and its UI extension, built by build-msi.ps1, which stages the
-  files and passes the three variables below.
+  files and passes the four variables below.
   Per-machine install into Program Files; bin\ goes on PATH. A Start menu
   entry "Freefall" runs freefall.cmd, which starts the brain and asks for
   tasks; "Freefall Shell" starts the WPF tray/popup shell. The installer shows
@@ -75,6 +75,7 @@
          set at run time so [INSTALLFOLDER] is the real one. -->
     <ui:WixUI Id="WixUI_Minimal" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.DialogBitmap)" />
     <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT"
                  Value="WinFall is installed in [INSTALLFOLDER]. Start it from the Start menu: WinFall."
                  After="CostFinalize"

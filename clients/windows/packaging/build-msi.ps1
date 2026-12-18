@@ -329,6 +329,7 @@ $Msi = Join-Path $Out "WinFall-$Version-x64.msi"
 # version, in a cache under out\ (wix reads .wix\extensions in the current
 # folder) so no extension from this machine's global cache is used.
 $UiExt = "WixToolset.UI.wixext/$WixVersion"
+Copy-Item -LiteralPath (Join-Path $Here "WinFallDialog.bmp") -Destination (Join-Path $Out "winfall-dialog.bmp")
 # WiX 5's cabinet worker is not long-path aware. The local-stt payload has
 # legitimate nested ONNX Runtime filenames that exceed MAX_PATH when this
 # repository lives under a long Documents path. Map the output directory to a
@@ -347,7 +348,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cannot add $UiExt" }
     & $Wix build (Join-Path $Here "Freefall.wxs") -arch x64 -ext $UiExt `
       -d "Version=$Version" -d "StageDir=$(Join-Path $ShortRoot 'stage')" `
-      -d "LicenseRtf=$(Join-Path $ShortRoot 'license.rtf')" -o (Join-Path $ShortRoot (Split-Path $Msi -Leaf))
+      -d "LicenseRtf=$(Join-Path $ShortRoot 'license.rtf')" -d "DialogBitmap=$(Join-Path $ShortRoot 'winfall-dialog.bmp')" `
+      -o (Join-Path $ShortRoot (Split-Path $Msi -Leaf))
     if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
   } finally {
     Pop-Location
