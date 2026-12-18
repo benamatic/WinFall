@@ -154,6 +154,8 @@ The screenshot measurement is local observation throughput. A screenshot does no
 
 **0.3.18 regression evidence:** 292 Rust tests passed, 285 Python tests passed, and 203 hidden WPF assertions passed. Two Rust manual-hardware tests and 37 Python platform/optional tests were skipped or ignored. The WPF Release build completed with no warnings or errors. Both independent MSI preflight checks passed; the 115 packaged Python source files and 4,613 dependency/runtime files were verified against the frozen build.
 
+**0.3.19 development candidate:** Independent source and package validation recorded 324 Rust harness-reported passes (three explicitly ignored manual markers), four opt-in actual private native fixture passes, and 223 hidden WPF assertions. The final affected voice regression passed 235 tests with 12 documented skips. The broader upstream Python collection before the final intent correction had 4,967 passes, 117 skips, and 62 failures: 59 reproduced on the 0.3.18-source baseline, and three passed isolated retests on both source versions. The unsigned MSI passed two read-only preflights. Physical Drive, wider app compatibility and microphone/acoustic acceptance remain open.
+
 See the [Windows port checklist](docs/windows-port-checklist.md) and [real-device acceptance plan](docs/windows-real-device-test-plan.md) for detailed results and remaining acceptance cases.
 
 ## Use it from other agents (MCP)
@@ -259,7 +261,7 @@ The Windows development MSI version is independent of the shared upstream Freefa
 | P0 | More informative local Windows decisions implemented. Exact native operation-time readback and stale-plan checks passed independent regression; generic or current-state completion remains unverified without evidence. |
 | P0 | Local voice latency and reliability improvements independently verified using generated speech and a scripted planner (983 ms to command admission); physical and hosted timing remain unmeasured. |
 | P1 | Real app compatibility remains open. Disposable two-app routing and native text insertion passed; browser readback requires isolated retest, Office unavailable, and Electron/Store/console matrix pending. |
-| P1 | Wider private native checkbox undo independently verified. Richer companion and activity review implemented; final independent UI verification pending. |
+| P1 | Wider private native checkbox undo independently verified. Richer companion and activity review independently verified with 223 hidden assertions. |
 | P1 | Physical hold-to-talk, microphone device transitions and acoustic echo reliability remain open; bounded stream and interruption/hold controls implemented and source-tested. |
 | P2 | Signed production installer, secure updates and disposable clean-install/rollback acceptance. |
 
