@@ -116,6 +116,18 @@ struct Output<F> {
     write: F,
 }
 
+fn shell_command_outcome(observed: Option<&Value>) -> &'static str {
+    // Only predefined outcome classes reach the shell. Observed plans and
+    // element details can contain private text and must never be logged.
+    match observed.and_then(|v| v.get("via")).and_then(Value::as_str) {
+        Some("dry-run") => "simulation",
+        Some("ax-value" | "ax-undo" | "ax-undo-toggle") => "readback",
+        Some("ax-select-all") => "selection",
+        Some("overlay" | "noop") => "non-input",
+        _ => "acknowledgement",
+    }
+}
+
 impl<F: FnMut(String)> Output<F> {
     fn emit(&mut self, event: Event) {
         self.seq += 1;
@@ -617,7 +629,8 @@ fn run_loop(a: &Args, backends: Backends, hooks: RunHooks, requests: Receiver<Re
             }
         }
         for result in &client.results {
-            output.diagnostic("command_result", &format!("{} ok={}", result.cmd_id, result.ok));
+            let outcome = shell_command_outcome(result.observed.as_ref());
+            output.diagnostic("command_result", &format!("{} outcome={} ok={}", result.cmd_id, outcome, result.ok));
         }
         for line in client.log.drain(..) { output.diagnostic("client", &line); }
         for event in client.companion_events() { output.companion(event); }
@@ -631,6 +644,25 @@ mod tests {
     use freefall_client_core::fakes;
     use std::net::TcpListener;
     use tungstenite::Message;
+
+    #[test]
+    fn shell_command_observation_is_allowlisted() {
+        for (via, expected) in [
+            ("dry-run", "simulation"),
+            ("ax-value", "readback"),
+            ("ax-undo", "readback"),
+            ("ax-undo-toggle", "readback"),
+            ("ax-select-all", "selection"),
+            ("overlay", "non-input"),
+            ("noop", "non-input"),
+            ("ax-press", "acknowledgement"),
+            ("private field text", "acknowledgement"),
+        ] {
+            let input = serde_json::json!({"via":via,"planned":["private"],"element":"private"});
+            assert_eq!(shell_command_outcome(Some(&input)), expected);
+        }
+        assert_eq!(shell_command_outcome(None), "acknowledgement");
+    }
 
     #[test]
     fn audio_onset_publishes_fresh_frame_or_hold_and_resets_periodic_cadence() {

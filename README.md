@@ -254,13 +254,13 @@ The Windows development MSI version is independent of the shared upstream Freefa
 
 | Priority | Work underway or planned |
 | --- | --- |
-| P0 | Reliable physical desktop-wide Drive, including secure-field scanning performance and multi-monitor takeover. |
-| P0 | Changed-image-only delivery with fresh frame metadata, timestamps and post-action feedback. |
-| P0 | More informative fast local decisions for task completion, intent, risk and stale plans. |
-| P0 | Lower voice-to-first-action latency and more reliable completion across varied tasks. |
-| P1 | Real app compatibility across browsers, Office, Electron, Store apps and consoles. |
-| P1 | Wider reversible undo, richer companion overlay and more complete activity review. |
-| P1 | Physical hold-to-talk, microphone device transitions and acoustic echo reliability. |
+| P0 | Physical desktop-wide Drive remains open. Secure-field scan optimization passed private native redaction; isolated multi-monitor takeover and Esc acceptance are pending. |
+| P0 | Changed-image-only delivery completed in development source. Negotiated reuse retains fresh timestamps, sequence and metadata, and passed independent native change/recovery tests. |
+| P0 | More informative local Windows decisions implemented. Exact native operation-time readback and stale-plan checks passed independent regression; generic or current-state completion remains unverified without evidence. |
+| P0 | Local voice latency and reliability improvements independently verified using generated speech and a scripted planner (983 ms to command admission); physical and hosted timing remain unmeasured. |
+| P1 | Real app compatibility remains open. Disposable two-app routing and native text insertion passed; browser readback requires isolated retest, Office unavailable, and Electron/Store/console matrix pending. |
+| P1 | Wider private native checkbox undo independently verified. Richer companion and activity review implemented; final independent UI verification pending. |
+| P1 | Physical hold-to-talk, microphone device transitions and acoustic echo reliability remain open; bounded stream and interruption/hold controls implemented and source-tested. |
 | P2 | Signed production installer, secure updates and disposable clean-install/rollback acceptance. |
 
 Additional realtime integrations and separate model experiments will be evaluated as optional capabilities. The default action-rate policy and user consent boundaries remain part of the design.

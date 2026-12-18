@@ -150,6 +150,10 @@
                                        Margin="0,3,0,0"
                                        Foreground="{DynamicResource SecondaryTextBrush}"
                                        Text="Safety: no active safety event" />
+                            <TextBlock x:Name="CaptureStatusTextBlock" Margin="0,3,0,0"
+                                       TextWrapping="Wrap" Foreground="{DynamicResource SecondaryTextBrush}"
+                                       AutomationProperties.Name="Capture availability"
+                                       Text="Capture: awaiting observation" />
                             <TextBlock x:Name="RecoveryTextBlock"
                                        Margin="0,8,0,0"
                                        TextWrapping="Wrap"
@@ -258,6 +262,7 @@
                              Background="{DynamicResource SurfaceBrush}"
                              BorderBrush="{DynamicResource BorderBrush}" Foreground="{DynamicResource TextBrush}" />
                     <ListBox x:Name="ActivityListBox" Grid.Row="1" Visibility="Collapsed"
+                             AutomationProperties.Name="Recorded activity, in observed order"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                              Background="{DynamicResource SurfaceBrush}"
                              BorderBrush="{DynamicResource BorderBrush}" Foreground="{DynamicResource TextBrush}">
@@ -275,7 +280,7 @@
                                 Content="Clear recorded activity" Click="OnClearActivityClicked" />
                         <TextBlock x:Name="ActivityHelpText" Visibility="Collapsed" Margin="0,6,0,0" TextWrapping="Wrap"
                                    Foreground="{DynamicResource MutedTextBrush}"
-                                   Text="Last 256 events this session, in observed order. Review only; no command arguments or screen content are retained." />
+                                   Text="Last 256 events in observed order. Plans, acknowledgements, native operation readback and task reports are distinct. Readback verifies the operation at that time. No command arguments or screen content are retained." />
                     </StackPanel>
                 </Grid>
             </TabItem>

@@ -19,6 +19,7 @@ fn session(provider: &str, decider: &str, stt: &str, voice_local: bool) -> Sessi
         provider_local: None,
         decider: Some(decider.into()),
         stt: Some(stt.into()),
+        frame_reuse: None,
         voice_local: Some(voice_local),
         owner_proof: None,
     }

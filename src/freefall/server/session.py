@@ -32,6 +32,7 @@ from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
+from ..decide.local import LocalDecider
 from ..providers import get_provider
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
@@ -263,6 +264,9 @@ class Session:
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
         self._validated_jpeg: tuple[bytes, int, int] | None = None
+        self._reuse_pending = None
+        self._reuse_recovery = None
+        self.frame_reuse = False
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
         self.tasks = TaskStore(next_id=task_ids)
@@ -494,6 +498,7 @@ class Session:
             raise ValueError("desktop Drive requires full-screen aggregate frame metadata")
         self.annotate_frame(frame, data)
         self.desktop_scope_hold = None
+        self._reuse_recovery = None
         if self.cfg.ring_size:
             self._validated_jpeg = (frame.jpeg, frame.width, frame.height)
         self.ring.push(frame, seq=frame.seq)
@@ -526,6 +531,7 @@ class Session:
             self.display = data["displays"][0]["id"]
         self.displays = {d["id"]: d for d in displays if isinstance(d, dict) and type(d.get("id")) is int}
         self.capabilities = {c for c in data.get("capabilities", []) if isinstance(c, str)}
+        self.frame_reuse = bool(self.cfg.ring_size and "frame.reuse" in self.capabilities)
         target = data.get("target_app")
         if target is not None and not (isinstance(target, str) and len(target) <= 256 and target.isprintable()):
             raise ValueError("invalid target_app")
@@ -580,6 +586,7 @@ class Session:
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
             **({"routines": True} if "routines" in self.capabilities else {}),
+            **({"frame_reuse": True} if self.frame_reuse else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
@@ -664,7 +671,25 @@ class Session:
             self.audio.extend(payload)
             self.feed_early(payload)
             return
-        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq) or (self.desktop_drive_session and seq <= self.desktop_received_seq):
+        reuse = kind == 4
+        if self._reuse_pending is not None:
+            if kind != 1:
+                raise ValueError("frame reuse metadata required before another frame")
+            # A full JPEG also serves as resynchronization after rejected metadata.
+            self._reuse_pending = None
+            self._reuse_recovery = ("waiting for a full frame", self.clock.now())
+        if reuse:
+            previous = self.ring.newest()
+            if (not self.frame_reuse or len(payload) != 4 or previous is None
+                    or previous.seq != int.from_bytes(payload, "big") or seq != previous.seq + 1
+                    or not previous.meta.get("meta_received") or "captured" not in previous.meta
+                    or ts <= previous.meta["client_ts"] or self.frame_hold(previous) is not None):
+                if self.frame_reuse:
+                    self._reuse_recovery = ("waiting for a full frame", self.clock.now())
+                    self.ring.notify()
+                raise ValueError("invalid or unavailable frame reference")
+            payload = previous.jpeg
+        if kind not in (1, 4) or (self.ring.newest() and seq <= self.ring.seq) or (self.desktop_drive_session and seq <= self.desktop_received_seq):
             raise ValueError("invalid frame kind or sequence")
         # An exact heartbeat can share the last accepted JPEG and its decoded
         # dimensions. The privacy mask and observation time can still change.
@@ -683,6 +708,9 @@ class Session:
                 im.load()
                 w, h = im.size
         if self.frame_guard is not None and not self.frame_guard(payload):
+            if reuse:
+                self._reuse_recovery = ("waiting for a privacy-approved full frame", self.clock.now())
+                self.ring.notify()
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
             # (the capture region changed) needs fresh window rects.
@@ -714,7 +742,12 @@ class Session:
                 changed=not prev or prev.jpeg != payload,
                 meta=meta,
         )
-        if self.desktop_drive_session:
+        if reuse:
+            # A reference is evidence of a new capture only after fresh metadata.
+            # Until then, it must not satisfy a planner or post-action settle.
+            self._reuse_pending = frame
+            self.ring.notify()
+        elif self.desktop_drive_session:
             # Pixels cannot reach the model or input dispatcher before their
             # full-screen aggregate scope is verified by the following meta.
             self.desktop_received_seq = seq
@@ -722,6 +755,7 @@ class Session:
             self.desktop_scope_hold = ("waiting for verified full-screen metadata", self.clock.now())
             self.ring.notify()
         else:
+            self._reuse_recovery = None
             self.ring.push(frame, seq=seq)
 
     def guard_tripped(self):
@@ -977,6 +1011,28 @@ class Session:
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
                 ):
                     raise ValueError("invalid frame metadata")
+                if self._reuse_pending is not None:
+                    frame = self._reuse_pending
+                    previous = self.ring.newest()
+                    if (d["seq"] != frame.seq or type(d.get("width")) is not int or d["width"] != frame.width
+                            or type(d.get("height")) is not int or d["height"] != frame.height
+                            or self.frames_held is not None or previous is None
+                            or any(d.get(key) != previous.meta.get(key) for key in ("display", "scale", "region"))):
+                        raise ValueError("invalid frame reuse metadata")
+                    self.annotate_frame(frame, d)
+                    if "captured" not in frame.meta or frame.meta["captured"] <= previous.meta["captured"]:
+                        raise ValueError("invalid frame reuse capture time")
+                    self._reuse_pending = None
+                    if self.desktop_drive_session:
+                        self.desktop_received_seq = frame.seq
+                        self.desktop_pending_frame = frame
+                        self.desktop_scope_hold = ("waiting for verified full-screen metadata", self.clock.now())
+                        self.accept_desktop_meta(d)
+                    else:
+                        self.ring.push(frame, seq=frame.seq)
+                    if self.early is not None:
+                        await self.maybe_early_intent()
+                    return
                 if self.desktop_drive_session:
                     self.accept_desktop_meta(d)
                     return
@@ -1460,6 +1516,7 @@ class Session:
             self._frame_generation += 1
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
         self._frame_hold = self.frames_held
+        self._reuse_pending = None
         self.ring.notify()
 
     def frame_hold(self, frame=None):
@@ -1471,6 +1528,10 @@ class Session:
         """
         if self.frames_held is not None:
             return self.frames_held
+        if self._reuse_pending is not None:
+            return ("waiting for frame reuse metadata", self._reuse_pending.t)
+        if self._reuse_recovery is not None:
+            return self._reuse_recovery
         if self.desktop_scope_hold is not None:
             return self.desktop_scope_hold
         frame = frame if frame is not None else self.ring.newest()
@@ -2110,9 +2171,17 @@ class Session:
                     await self.label("Thinking")
                 try:
                     await self.fresh()
-                    answers = await get_decider(self.cfg.decider, self.cfg).decide(
+                    decider = get_decider(self.cfg.decider, self.cfg)
+                    # A direct Windows MCP question supplies no trusted native
+                    # outcome context. Ignore any caller-provided evidence.
+                    kwargs = (
+                        {"state": {"platform": "windows"}}
+                        if self.platform == "windows" and type(decider) is LocalDecider else {}
+                    )
+                    answers = await decider.decide(
                         [Question(**q) for q in args["questions"]],
                         images=self.ring.latest(),
+                        **kwargs,
                     )
                 finally:
                     if thinking and self.status == "Thinking":

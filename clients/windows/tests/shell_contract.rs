@@ -41,6 +41,7 @@ fn session_created_maps_to_connection_and_privacy_events() {
         provider_local: None,
         decider: Some("decider.local".into()),
         stt: Some("stt.local".into()),
+        frame_reuse: None,
         voice_local: Some(true),
         owner_proof: None,
     });

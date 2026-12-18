@@ -43,6 +43,7 @@ from ..commands import (
 )
 from ..decide import base as dq
 from ..decide.base import Decider
+from ..decide.local import LocalDecider
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
 from ..redact import error_text
@@ -79,6 +80,10 @@ RETURN_KEYCODES = frozenset({0x0D}) if sys.platform == "win32" else frozenset({3
 # The sink saw a stop after its last await before posting the line: the
 # line was never sent (server/dispatch.py WireSink.execute).
 STOPPED_BEFORE_SEND = "stopped_before_send"
+NATIVE_OPERATION_SUMMARY = (
+    "The requested native operation was verified by field readback. "
+    "The current field value has not been independently rechecked."
+)
 # A keyboard line after a terminal confirmation whose target app could not be
 # brought back to the front (issue #236): refused, nothing typed.
 TARGET_NOT_IN_FRONT = "target app is not in front; nothing was typed"
@@ -578,7 +583,7 @@ class Brain:
             return None
         return Mapping.for_frame(frame).to_shot(gx, gy)
 
-    async def _decide(self, questions, *, text: str, images=()) -> list | None:
+    async def _decide(self, questions, *, text: str, images=(), state=None) -> list | None:
         if self.decider is None:
             return None
         t0 = time.perf_counter()
@@ -586,7 +591,12 @@ class Brain:
             # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
             # cancel that lands as the answer arrives (tests/test_no_wait_for.py).
             async with asyncio.timeout(8.0):
-                answers = await self.decider.decide(questions, text=text, images=list(images))
+                kwargs = (
+                    {"state": {**state, "platform": "windows"}}
+                    if isinstance(self.decider, LocalDecider) and state is not None
+                    and resolve_platform(self.cfg.platform) == "windows" else {}
+                )
+                answers = await self.decider.decide(questions, text=text, images=list(images), **kwargs)
         except Exception as exc:
             self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
             self._log("decision_error", questions=[q.name for q in questions], error=str(exc)[:300])
@@ -2051,14 +2061,17 @@ class Brain:
         while True:
             await asyncio.sleep(0.1)
             f = self.ring.newest()
-            if f is None or not f.changed or f.t <= request_t or f.seq <= checked_seq:
+            if f is None or f.t <= request_t or f.seq <= checked_seq:
+                continue
+            geometry_changed = resolve_platform(self.cfg.platform) == "windows" and self._capture_geometry_changed(base, f)
+            if not f.changed and not geometry_changed:
                 continue
             if self._last_dispatch_t is not None and f.t - self._last_dispatch_t < 1.0:
                 continue
             checked_seq = f.seq
-            if self._small_change(f, base):
+            if not geometry_changed and self._small_change(f, base):
                 continue  # a caret, a counter, the pointer: not a stale plan
-            if self._already_changing(f) and await self._same_elements(f, base):
+            if not geometry_changed and self._already_changing(f) and await self._same_elements(f, base):
                 # The area that changed was already changing (a video, a
                 # ticker) and accessibility sees nothing new: the plan still
                 # holds, and no frame goes to a model. A change in a new area
@@ -2070,13 +2083,27 @@ class Brain:
                 continue
             plan = "; ".join(self.confirmed[-6:]) or self.task
             answers = await self._decide(
-                [dq.needs_replan()], text=f"Task: {self.task}\nPlan so far: {plan}", images=[f]
+                [dq.needs_replan()], text=f"Task: {self.task}\nPlan so far: {plan}", images=[f],
+                state={"target_changed": geometry_changed},
             )
             if answers and (answers[0].probability or 0) >= 0.6:
                 self.print(f"needs_replan p={answers[0].probability:.2f}: stopping this turn")
                 self.feedback.append("The screen changed unexpectedly; re-plan from the new screenshot.")
                 self.interrupt("needs_replan")
                 return
+
+    @staticmethod
+    def _capture_geometry_changed(base: Frame | None, frame: Frame) -> bool:
+        """A known change in capture geometry or window count invalidates local plans."""
+        if base is None:
+            return False
+        if (base.width, base.height) != (frame.width, frame.height):
+            return True
+        for key in ("display", "region", "windows", "scale"):
+            previous, current = base.meta.get(key), frame.meta.get(key)
+            if previous is not None and current is not None and previous != current:
+                return True
+        return False
 
     def _already_changing(self, f: Frame, margin: int = 8) -> bool:
         """True when the area that changed in `f` lies inside an area that
@@ -2195,10 +2222,14 @@ class Brain:
         can read the result label instead of only squinting at pixels."""
         if self.elements is None:
             return ""
-        # Never wait here (a decision is on the critical path) and never use a
-        # table read before this frame: its values could contradict the image.
+        # Never wait here (a decision is on the critical path) or mix a table
+        # from another frame with this image.
         table = self.elements.for_frame(frame.width, frame.height)
-        state = table.state_text() if table and table.frame_seq >= frame.seq else ""
+        aligned = table and (
+            table.frame_seq == frame.seq if resolve_platform(self.cfg.platform) == "windows"
+            else table.frame_seq >= frame.seq
+        )
+        state = table.state_text() if aligned else ""
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
     def frontmost_app(self) -> str | None:
@@ -2244,6 +2275,10 @@ class Brain:
             return None
         return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
 
+    def _native_completion(self, frame: Frame) -> bool:
+        """No native outcome contract in the generic executor."""
+        return False
+
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
         if self._frames_held_now():
@@ -2258,6 +2293,7 @@ class Brain:
             text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
             + await self._app_state(frame),
             images=[frame],
+            state={"native_completion": self._native_completion(frame)},
         )
         if not answers or answers[0].probability is None:
             return None
@@ -2283,6 +2319,7 @@ class Brain:
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
             images=[frame],
+            state={"native_completion": self._native_completion(frame)},
         )
         if not answers or answers[0].probability is None:
             return None
@@ -2366,10 +2403,21 @@ class Brain:
                 and self.decider is not None
                 and not self.cfg.dry_run
             ):
-                # Overlap: the planner starts on the same frame while step_done
-                # judges it; the planner's commands wait for the answer.
-                self._hold = asyncio.Event()
-                early = asyncio.create_task(self._early_done())
+                if type(self.decider) is LocalDecider and resolve_platform(self.cfg.platform) == "windows":
+                    # The offline verdict is immediate. Avoid starting another
+                    # planner request when native readback already proves it.
+                    p = await self._early_done()
+                    if p is not None and p >= self.cfg.early_done_threshold:
+                        self._log("early_done", turn=turn, p=p)
+                        result.status, result.verified_p = "done", p
+                        result.summary = NATIVE_OPERATION_SUMMARY
+                        turn -= 1
+                        break
+                else:
+                    # Other deciders may take time: overlap planning while its
+                    # commands wait for the verdict.
+                    self._hold = asyncio.Event()
+                    early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
             self._inspected = self._showed = self._refused_turn = False
             self._turn_strokes = self._stroke_points = 0
@@ -2536,7 +2584,13 @@ class Brain:
                         f"(the latest screenshot does not show the claimed effect; {why})"
                     )
                     break
-                result.status, result.summary = "done", summary
+                result.status = "done"
+                result.summary = (
+                    NATIVE_OPERATION_SUMMARY
+                    if type(self.decider) is LocalDecider and resolve_platform(self.cfg.platform) == "windows"
+                    and verify and p == 1.0
+                    else summary
+                )
                 break
             # Let the screen react before the next observation.
             await self._settle()

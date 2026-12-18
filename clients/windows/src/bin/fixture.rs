@@ -29,7 +29,7 @@ mod app {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
-        BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
+        BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
         GetDlgItem, GetForegroundWindow, GetMessageW, GetWindowTextW, HMENU, HWND_TOPMOST, IDC_ARROW, KillTimer,
         LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
         SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -198,6 +198,16 @@ mod app {
                 BUTTON_ID,
                 [100, 110, 140, 34],
             )?;
+            if std::env::args().any(|arg| arg == "--toggle-fixture") {
+                child(
+                    hwnd,
+                    w!("BUTTON"),
+                    w!("Disposable checkbox"),
+                    WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+                    4,
+                    [100, 154, 220, 28],
+                )?;
+            }
             if background {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 // Only explicitly placed test fixtures need to be above

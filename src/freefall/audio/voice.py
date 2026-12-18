@@ -18,6 +18,8 @@ from typing import AsyncIterator, Awaitable, Callable
 
 from ..decide import base as dq
 from ..decide.base import Decider
+from ..decide.local import LocalDecider
+from ..platforms import resolve_platform
 from .early import EarlyTranscriber
 from .stt import STT
 from .utterance import clean_transcript
@@ -100,7 +102,12 @@ class VoicePipeline:
         t0 = time.perf_counter()
         try:
             async with asyncio.timeout(5.0):
-                answers = await self.decider.decide(questions, text=text)
+                # The standalone voice pipeline runs on the brain's own OS.
+                kwargs = (
+                    {"state": {"platform": "windows"}}
+                    if isinstance(self.decider, LocalDecider) and resolve_platform(None) == "windows" else {}
+                )
+                answers = await self.decider.decide(questions, text=text, **kwargs)
             probs = [a.probability for a in answers if a.probability is not None]
             return (min(probs) if probs else None), (time.perf_counter() - t0) * 1000
         except Exception:

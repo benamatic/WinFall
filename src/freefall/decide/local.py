@@ -26,7 +26,8 @@ RISKY = re.compile(
     r"\b(send(?:s|ing)?|sent|submit(?:s|ting)?|submissions?|repl(?:y|ies|ying)|forward(?:s|ing)?|"
     r"publish(?:es|ing)?|post(?:s|ing)?|tweet(?:s|ing)?|delet(?:e|es|ing|ions?)|remov(?:e|es|ing|al)|"
     r"eras(?:e|es|ing|ure)|trash(?:es|ing)?|empty(?:ing)?\s+(?:the\s+)?trash|permanently|"
-    r"uninstall(?:s|ing)?|format|rm\s+-rf|drop\s+table|buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|"
+    r"uninstall(?:s|ing)?|format|rm\s+-rf|drop\s+table|factory\s+reset|wipe\s+(?:the\s+)?(?:disk|drive|computer)|"
+    r"empty\s+(?:the\s+)?recycle\s+bin|buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|"
     r"payments?|checkout|plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?orders?|order\s+now|transfer(?:s|ring)?|"
     r"wires?|passwords?|passcodes?|passphrases?|credentials?|(?:api|secret|private)\s+keys?|"
     r"unsubscrib(?:e|es|ing)|sign(?:s|ing)?[\s-]*in|log(?:s|ging)?[\s-]*in|logins?|resend(?:s|ing)?|"
@@ -47,6 +48,12 @@ MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|for
 IMPERATIVE = re.compile(
     r"\b(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|"
     r"can you|could you|please|help me|let'?s|freefall)\b",
+    re.I,
+)
+WINDOWS_IMPERATIVE = re.compile(
+    r"^\s*(?:(?:hey|well|actually|okay|ok|so|um|uh|alright)[,\s]+)*"
+    r"(open|search|click|go to|find|show|type|scroll|close|play|send|write|move|start|stop|"
+    r"replace|undo|can you|could you|would you|will you|please|help me|let'?s|freefall|winfall)\b",
     re.I,
 )
 
@@ -210,8 +217,9 @@ def risky(text: str) -> bool:
     return False
 
 
-def imperative(text: str) -> bool:
-    return bool(IMPERATIVE.search(text) or IMPERATIVE_I18N.search(text) or IMPERATIVE_I18N_PLAIN.search(text))
+def imperative(text: str, *, windows=False) -> bool:
+    english = WINDOWS_IMPERATIVE if windows else IMPERATIVE
+    return bool(english.search(text) or IMPERATIVE_I18N.search(text) or IMPERATIVE_I18N_PLAIN.search(text))
 
 
 def risk_level(text: str, levels: int = 5) -> float:
@@ -236,9 +244,18 @@ class LocalDecider:
             a = Answer(q.name, q.kind, backend=self.name)
             if q.kind == "predicate":
                 if q.name == "addressed_to_agent":
-                    a.probability = 0.85 if imperative(text) else 0.3
+                    windows = bool(state and state.get("platform") == "windows")
+                    a.probability = 0.85 if imperative(text, windows=windows) else 0.3
                 elif q.name == "needs_replan":
-                    a.probability = 0.1
+                    if not state or state.get("platform") != "windows":
+                        a.probability = 0.1  # legacy shared-client contract
+                    elif state.get("target_changed") is True:
+                        a.probability = 1.0
+                elif q.name == "step_done":
+                    if not state or state.get("platform") != "windows":
+                        a.probability = 0.5  # legacy shared-client contract
+                    elif state.get("native_completion") is True:
+                        a.probability = 1.0
                 else:
                     a.probability = 0.5
             elif q.kind == "choice":

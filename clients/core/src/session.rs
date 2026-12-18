@@ -142,6 +142,8 @@ pub struct Client<T: Transport> {
     frames: VecDeque<(u32, Mapping)>,
     captured_at: VecDeque<(u32, f64)>,
     frames_held: bool,
+    frame_reuse: bool,
+    last_jpeg: Option<(u32, Vec<u8>, [u32; 2])>,
     frame_windows: VecDeque<(u32, Vec<privacy::WindowInfo>)>,
     frame_foregrounds: VecDeque<(u32, Option<TargetBinding>)>,
     action_target: Option<TargetBinding>,
@@ -192,6 +194,8 @@ impl<T: Transport> Client<T> {
             frames: VecDeque::new(),
             captured_at: VecDeque::new(),
             frames_held: false,
+            frame_reuse: false,
+            last_jpeg: None,
             frame_windows: VecDeque::new(),
             frame_foregrounds: VecDeque::new(),
             action_target: None,
@@ -268,6 +272,9 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
+        if self.cfg.platform.as_deref() == Some("windows") {
+            capabilities.push("frame.reuse".into());
+        }
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
@@ -329,6 +336,8 @@ impl<T: Transport> Client<T> {
                 && !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, expected)) {
                 return Err(NOT_OURS.into());
             }
+            self.frame_reuse = create.capabilities.iter().any(|cap| cap == "frame.reuse")
+                && c.frame_reuse == Some(true);
             self.handle(&BrainEvent::SessionCreated(c.clone()))?;
             return Ok(c);
         }
@@ -479,6 +488,7 @@ impl<T: Transport> Client<T> {
                 self.companion_events.push(json!({"type":"companion","kind":"clear"}));
             }
         }
+        self.last_jpeg = None;
         self.frames_held = true;
     }
 
@@ -555,8 +565,16 @@ impl<T: Transport> Client<T> {
             }
         }
         let size = [frame.width, frame.height];
-        self.t
-            .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
+        if self.frame_reuse && !self.frames_held
+            && let Some((previous, jpeg, previous_size)) = &self.last_jpeg
+            && *previous_size == size && *jpeg == frame.jpeg
+            && self.frames.back().is_some_and(|(_, mapping)| mapping.region == plan.region)
+            && self.frame_keeps.back().is_some_and(|(_, keep)| *keep == plan.keep)
+        {
+            self.t.send_binary(media::encode(MediaKind::ScreenReuse, self.now(), seq, &previous.to_be_bytes()))?;
+        } else {
+            self.t.send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
+        }
         let private = plan.keep.is_some();
         let meta = FrameMeta {
             seq,
@@ -570,6 +588,9 @@ impl<T: Transport> Client<T> {
             captured: Some(captured),
         };
         self.send(ev::FRAME_META, &meta)?;
+        // The first full JPEG on recovery can precede the state-clear event.
+        // Send another full image on the next capture before reusing it.
+        self.last_jpeg = (self.frame_reuse && !self.frames_held).then_some((seq, frame.jpeg, size));
         self.frames.push_back((
             seq,
             Mapping {
@@ -676,7 +697,13 @@ impl<T: Transport> Client<T> {
                 self.labels.push(l.label.clone());
             }
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
-            BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
+            BrainEvent::Error(e) => {
+                if e.code == "bad_event" {
+                    // Recover a rejected reference with a complete image.
+                    self.last_jpeg = None;
+                }
+                self.log.push(format!("brain error {}: {}", e.code, e.message));
+            }
             BrainEvent::Commands(c) => {
                 for cmd in &c.cmds {
                     if self.seen_commands.contains(&cmd.cmd_id) {
@@ -1113,6 +1140,11 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
+        if self.cfg.platform.as_deref() == Some("windows") && self.cfg.mode == Mode::Background {
+            // Raw input has no exact native reversible outcome. Do not let an
+            // earlier operation be mistaken for an undo of this input.
+            self.b.ax.forget_background_undo();
+        }
         match self.b.input.post(&events, self.cfg.mode, target) {
             Ok(via) => Ok(json!({ "via": via })),
             Err(e) => {
@@ -1208,6 +1240,9 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::Background {
             // Do not retain keys or selection across a named app switch.
             self.release_input();
+            if self.cfg.platform.as_deref() == Some("windows") {
+                self.b.ax.forget_background_undo();
+            }
         }
         let bound = self.b.input.open_app(name, self.cfg.mode, private)?;
         if private.is_some_and(|expected| expected != bound) { return Err("off_target_app".into()); }
@@ -1464,6 +1499,47 @@ mod tests {
         client.invalidate_capture_context();
         assert!(client.run(&command("click 100 100", Some(3))).is_err());
         assert!(client.run(&command("release shift", None)).is_ok());
+    }
+
+    #[test]
+    fn frame_reuse_negotiates_and_keeps_fresh_capture_sequence() {
+        use crate::fakes;
+        use crate::transport::mem_pair;
+
+        for negotiated in [false, true] {
+            let (backends, _) = fakes::backends(None);
+            let (client, mut brain) = mem_pair();
+            let mut client = Client::new(ClientConfig::new("freefall-windows/test"), client, backends);
+            brain.send_text(json!({
+                "type":"session.created","data":{"session":"s", "brain":"fixture","frame_reuse":negotiated}
+            }).to_string()).unwrap();
+            client.start(Duration::from_millis(100)).unwrap();
+            assert!(matches!(brain.recv(Duration::ZERO).unwrap(), Some(Incoming::Text(_))));
+            for seq in 1..=5 {
+                if seq == 3 {
+                    client.invalidate_capture_context();
+                }
+                assert!(client.capture_once().unwrap());
+                let Some(Incoming::Binary(bytes)) = brain.recv(Duration::ZERO).unwrap() else {
+                    panic!("expected observation");
+                };
+                let (kind, _, number, payload) = media::decode(&bytes).unwrap();
+                assert_eq!(seq, number);
+                if negotiated && matches!(seq, 2 | 5) {
+                    assert_eq!(kind, MediaKind::ScreenReuse);
+                    assert_eq!(payload, &(seq - 1).to_be_bytes());
+                } else {
+                    assert_eq!(kind, MediaKind::ScreenFrame);
+                    assert_eq!(payload, fakes::FIXTURE_JPEG);
+                }
+                let Some(Incoming::Text(meta)) = brain.recv(Duration::ZERO).unwrap() else {
+                    panic!("expected fresh observation metadata");
+                };
+                let meta: Value = serde_json::from_str(&meta).unwrap();
+                assert_eq!(meta["data"]["seq"], seq);
+                assert!(meta["data"]["captured"].is_number());
+            }
+        }
     }
 
     #[test]

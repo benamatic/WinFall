@@ -19,6 +19,7 @@ fn owner_proof_is_not_present_in_shell_events_or_diagnostics() {
         provider_local: None,
         decider: Some("decider.local".into()),
         stt: Some("local-stt".into()),
+        frame_reuse: None,
         voice_local: Some(true),
         owner_proof: Some(API_KEY.into()),
     });

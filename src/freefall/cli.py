@@ -2318,7 +2318,7 @@ async def _voice_listen_async(args, *, initial_streaming: bool = False) -> int:
                     stop_wait.cancel()
                     await asyncio.gather(next_chunk, stop_wait, return_exceptions=True)
                     raise RuntimeError(
-                        "No audio frames received from the default microphone. "
+                        f"No audio frames received from the {'default' if args.microphone_device == 'default' else 'selected'} microphone. "
                         "Check Windows input device and restart listening."
                     )
                 if stop_wait in done:

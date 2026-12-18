@@ -90,3 +90,29 @@ def test_missing_selected_device_does_not_open_default(monkeypatch):
     with pytest.raises(RuntimeError, match="unavailable or ambiguous"):
         asyncio.run(capture())
     assert not fake.opened
+
+@pytest.mark.parametrize("kind", ["backlog", "status", "short-frame"])
+def test_discontinuous_microphone_refuses_buffered_audio(monkeypatch, kind):
+    fake = SoundDevice()
+    monkeypatch.setitem(sys.modules, "sounddevice", fake)
+    selected = next(device["id"] for device in sources.input_devices(fake) if "Headset" in device["name"])
+
+    async def capture():
+        async with aclosing(sources.mic_chunks(device_id=selected)) as stream:
+            await anext(stream)
+            settings = fake.opened[0]
+            frames = settings["blocksize"]
+            callback = settings["callback"]
+            callback(bytes(frames * 2), frames, None, None)
+            if kind == "backlog":
+                for _ in range(sources.MIC_BACKLOG_MS // sources.CHUNK_MS + 1):
+                    callback(bytes(frames * 2), frames, None, None)
+            elif kind == "status":
+                callback(bytes(frames * 2), frames, None, True)
+            else:
+                callback(bytes(frames * 2 - 2), frames, None, None)
+            # An overflowing producer must not replay its queued prefix.
+            await anext(stream)
+
+    with pytest.raises(RuntimeError, match="Restart listening on the selected microphone"):
+        asyncio.run(capture())

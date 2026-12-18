@@ -1,6 +1,7 @@
 import asyncio
 from unittest.mock import patch
 
+from brain_host import as_brain_host
 from freefall.act.ax import AXElement
 from freefall.act.executor import Executor
 from freefall.act.quartz import DryRunBackend
@@ -8,6 +9,7 @@ from freefall.brain import Brain, BrainConfig, timing_table
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
 from freefall.decide.fake import FakeDecider
+from freefall.decide.local import LocalDecider
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
@@ -225,6 +227,33 @@ def test_early_step_done_ends_task_before_the_next_turn_acts():
     assert len(provider.calls) == 2
     assert len(clicks(backend)) == 1
     assert [t.command for t in result.timings] == ["click 10 10"]
+
+
+def test_local_native_readback_ends_before_another_planner_request(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    brain, provider, backend, _ = make(
+        ['type "fixture"\n', 'type "fixture"\ndone "done"\n'],
+        decider=LocalDecider(), dry_run=False, app_response_timeout_s=0.01, platform="windows",
+    )
+    # The real SessionBrain obtains this from its scoped native journal.
+    brain._native_completion = lambda frame: True
+    result = asyncio.run(brain.run('replace all text with "fixture"'))
+    assert result.status == "done" and result.verified_p == 1.0
+    assert "verified by field readback" in result.summary
+    assert "not been independently rechecked" in result.summary
+    assert len(provider.calls) == 1 and result.turns == 1
+    assert [timing.command for timing in result.timings] == ['type "fixture"']
+
+
+def test_unknown_local_completion_only_abstains_in_windows_session(monkeypatch):
+    for platform, status, probability in (("windows", "unverified", None), ("macos", "done", 0.5), ("linux", "done", 0.5)):
+        as_brain_host(monkeypatch, platform)
+        brain, provider, _, _ = make(
+            'done "ready"\n', decider=LocalDecider(), dry_run=False, platform=platform,
+        )
+        result = asyncio.run(brain.run("check label"))
+        assert (result.status, result.verified_p) == (status, probability)
+        assert len(provider.calls) == 1
 
 
 def test_early_step_done_below_threshold_lets_the_turn_act():

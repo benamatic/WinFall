@@ -121,3 +121,34 @@ def test_windows_scroll_prompt_uses_whole_detents_only_on_windows():
     assert "multiples of 120" in system_prompt(platform="windows")
     assert "multiples of 120" not in system_prompt(platform="macos")
     assert "multiples of 120" not in system_prompt(platform="linux")
+
+
+
+def test_desktop_reuses_pixels_only_with_verified_fresh_aggregate_scope():
+    async def run():
+        s = session()
+        try:
+            await s.create(create_data(capabilities=["frame.reuse"]))
+            assert s.frame_reuse
+            assert any(args[0] == "session.created" and kwargs.get("frame_reuse") is True
+                       for args, kwargs in s.emit.await_args_list)
+            s.media(jpeg(1))
+            await metadata(s, 1)
+            s.media(HEADER.pack(4, 0.7, 2) + (1).to_bytes(4, "big"))
+            assert s.ring.seq == 1 and s.frame_hold() is not None
+            with pytest.raises(ValueError, match="frame reuse"):
+                await metadata(s, 2, captured=0.6, region=[0, 0, 256, 108])
+            assert s.ring.seq == 1 and s.frame_hold() is not None
+            s.media(jpeg(3))
+            await metadata(s, 3)
+            s.media(HEADER.pack(4, 0.7, 4) + (3).to_bytes(4, "big"))
+            await metadata(s, 4, captured=0.6)
+            assert s.ring.seq == 4 and not s.ring.newest().changed
+            assert s.frame_hold() is None
+            await client_state(s, drive_consent=False)
+            assert not s.consent and s.mode == "dry-run"
+            with pytest.raises(ValueError, match="consent"):
+                s.validate_mode("drive")
+        finally:
+            s.tasks.close()
+    asyncio.run(run())

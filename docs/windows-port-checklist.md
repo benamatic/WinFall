@@ -224,3 +224,23 @@ The installed 0.3.17 package was verified against its frozen stage, including th
 Physical global capture remains fail-closed. A private fixture benchmark is not a global desktop action acceptance or evidence of 300 native actions/min. Named ChatGPT subscription planner receives selected image/text context and still uses the standard Low effort route, with no additional hosted worker fan-out. Local model and separate realtime transport experiments remain deferred.
 - Packaged WinFall 0.3.18 x64, 54,644,894 bytes, SHA-256 `C429B8B29D951E15DD90B6063096E4F5A7E30A2034679CA51F26F8A8E559E1CC`. Both independent MSI preflight checks passed. All 115 frozen Python source files matched and 4,613 dependency/runtime hashes were unchanged. The previous installed version remains 0.3.17.
 - Exact package-stage native private fixture with local scripted brain: three actual wheel callbacks in each rate mode, foreground unchanged. Normal gaps 1,001.4 and 1,018.5 ms. Explicit Fast gaps 510.3 and 510.9 ms. No model service called. An earlier secondary-monitor fixture attempt held because no target window intersected the selected display; no input was posted on that attempt.
+
+## December 18, 2026 — current README P0/P1 roadmap sprint
+
+The preceding milestones document historical acceptance at earlier builds. This checklist tracks the current roadmap in README.md from the 54a34ed baseline, with the prior 0.3.18 release evidence retained. A development-source pass and a manual hardware pass require separate evidence.
+
+### P0
+
+- [x] Negotiated changed-image-only delivery with fresh sequence, timestamp, geometry, and metadata; older peers continue to receive full JPEG. Independent native private fixture demonstrated unchanged-image reference, changed JPEG following an independently read edit, and reference recovery with the foreground unchanged. Focused frame/hold/consent/protocol/settle tests passed 73/73.
+- [x] Conservative local Windows completion, intent, risk, and stale-plan decisions with scoped operation-time native evidence and fresh capture. Independent 457-test decision, effects, MCP, voice, frame and stale/repeat regression passed. Unknown current-state or generic semantic evidence remains unverified; non-Windows compatibility preserved.
+- [ ] Reliable physical desktop-wide Drive and secure-scan performance. Secure scanning source optimized without reducing existing coverage or bounds; actual private password redaction verified. Two-monitor physical takeover, Esc, and desktop-wide acceptance deferred by the user for a separately arranged run.
+- [x] Local voice-to-first-action latency and reliable completion software. Independent generated PCM and scripted planner integration admitted a safe command at 983.26 ms after first voiced PCM, before audio-end; simulated acknowledgement at 995.86 ms. Independent voice regression passed 84/84. Actual hardware and hosted latency remain separate.
+
+### P1
+
+- [ ] Real app compatibility. Two actual disposable app routing/readback scenarios passed on a separate unselected desktop and standard private UIA Insert independently passed native readback; Chrome's isolated local-page edit failed exact value verification and foreground preservation was not established. A bounded read-only verification improvement after a single SetValue passed deterministic and native Win32 tests; Chrome requires isolated retest. Browser/Electron tests stopped; Office unavailable in current inventory; Store and console acceptance remain open.
+- [x] Wider reversible undo for a standard native private two-state checkbox, with exact identity and independent state readback. Eight-step bound, external change refusal, unrelated action invalidation, Stop, and unchanged foreground independently verified. This proves checkbox control-state restoration.
+- [ ] Richer companion, safety acknowledgement and activity review. Source complete, WPF Release clean, developer hidden harness 218/218; independent final retest pending.
+- [ ] Physical hold-to-talk, microphone device transitions, and acoustic echo reliability. Software and generated-speech test work continues; physical tests deferred by the user.
+
+Final cross-platform/source regression, package freeze, and independent preflight remain to be completed.

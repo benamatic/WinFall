@@ -443,6 +443,19 @@ fn background_fixture_redacts_password_and_replaces_selection() {
     let mut current = Vec::new();
     values(&tree, &mut current);
     assert!(current.iter().any(|v| v == "independent user edit"));
+    let (elements, _) = privacy::element_table(&tree, target, [framed.width, framed.height]);
+    let field = elements.iter().find(|entry| entry.value.as_deref() == Some("independent user edit"))
+        .expect("actual disposable field missing from accessibility table");
+    assert_eq!(b.ax.act(target, field, &AxAction::Insert(" QA".into())).unwrap(), "ax-value");
+    let mut buffer = [0u16; 128];
+    let mut count = 0;
+    assert_ne!(unsafe {
+        SendMessageTimeoutW(edit, windows::Win32::UI::WindowsAndMessaging::WM_GETTEXT,
+            WPARAM(buffer.len()), LPARAM(buffer.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, Some(&mut count))
+    }.0, 0);
+    assert_eq!(String::from_utf16(&buffer[..count]).unwrap(), "independent user edit QA");
+    eprintln!("UIA element insert verified independently by native edit readback");
     assert_eq!(unsafe { GetForegroundWindow() }, foreground);
 
     // Repeated live private frames keep the same secure scope while the
@@ -551,6 +564,15 @@ fn screen_background_switches_two_real_disposable_apps_without_focus_theft() {
     std::fs::create_dir(&dir).unwrap();
     let alpha_path = dir.join("WinFallDynamicAlpha.exe");
     let beta_path = dir.join("WinFallDynamicBeta.exe");
+    let bootstrap_path = dir.join("WinFallDynamicBootstrap.exe");
+    // A fresh unselected Desktop can attach its initial auxiliary windows
+    // to the first GUI process. Give those windows a separate fixture owner.
+    let bootstrap = if std::env::var("FREEFALL_WINDOWS_DYNAMIC_ALTERNATE_DESKTOP").as_deref() == Ok("1") {
+        std::fs::copy(env!("CARGO_BIN_EXE_freefall-fixture"), &bootstrap_path).unwrap();
+        Some(fixture_from_path(&bootstrap_path, &["--background-fixture", "--fixture-position=1800,900"]))
+    } else {
+        None
+    };
     std::fs::copy(env!("CARGO_BIN_EXE_freefall-fixture"), &alpha_path).unwrap();
     std::fs::copy(env!("CARGO_BIN_EXE_freefall-fixture"), &beta_path).unwrap();
     let alpha = fixture_from_path(&alpha_path, &["--background-fixture", "--fixture-position=80,650"]);
@@ -585,6 +607,23 @@ fn screen_background_switches_two_real_disposable_apps_without_focus_theft() {
     assert_eq!(backends.input.background_target_at(gx, gy).unwrap(), beta_target);
     let px = ((gx - region[0]) * 1280.0 / region[2]).floor() as i64;
     let py = ((gy - region[1]) * 800.0 / region[3]).floor() as i64;
+    // Alternate desktop tests may see additional system-created windows for
+    // one fixture PID, making app-name launch intentionally ineligible. The
+    // independent closed-app test covers open; this variant tests point
+    // routing to both actual visible app identities on the disposable desktop.
+    let alpha_command = if std::env::var("FREEFALL_WINDOWS_DYNAMIC_POINT_ONLY").as_deref() == Ok("1") {
+        let alpha_window = fake.windows.iter().find(|window| {
+            window.owner == alpha_target && window.on_screen && window.rect[2] >= 440.0 && window.rect[3] >= 200.0
+        }).unwrap();
+        let ax = alpha_window.rect[0] + alpha_window.rect[2] / 2.0;
+        let ay = alpha_window.rect[1] + alpha_window.rect[3] / 2.0;
+        assert_eq!(backends.input.background_target_at(ax, ay).unwrap(), alpha_target);
+        let point_x = ((ax - region[0]) * 1280.0 / region[2]).floor() as i64;
+        let point_y = ((ay - region[1]) * 800.0 / region[3]).floor() as i64;
+        format!("move {point_x} {point_y}")
+    } else {
+        "open \"WinFallDynamicAlpha\"".to_string()
+    };
     backends.capture = Box::new(fake);
     let (client_end, mut brain) = mem_pair();
     let mut cfg = ClientConfig::new(CLIENT_NAME);
@@ -599,7 +638,7 @@ fn screen_background_switches_two_real_disposable_apps_without_focus_theft() {
     brain
         .send_text(
             json!({"type":"computer.commands","session":"s_dynamic","ts":0,"data":{"cmds":[
-                {"cmd_id":"a-open","line":"open \"WinFallDynamicAlpha\"","frame_seq":1},
+                {"cmd_id":"a-target","line":alpha_command,"frame_seq":1},
                 {"cmd_id":"a-select","line":"press ctrl+a","frame_seq":1},
                 {"cmd_id":"a-value","line":"type \"alpha value\"","frame_seq":1},
                 {"cmd_id":"b-point","line":format!("move {px} {py}"),"frame_seq":1},
@@ -632,6 +671,10 @@ fn screen_background_switches_two_real_disposable_apps_without_focus_theft() {
     drop(client);
     drop(alpha);
     drop(beta);
+    if let Some(bootstrap) = bootstrap {
+        drop(bootstrap);
+        std::fs::remove_file(bootstrap_path).unwrap();
+    }
     std::fs::remove_file(alpha_path).unwrap();
     std::fs::remove_file(beta_path).unwrap();
     std::fs::remove_dir(dir).unwrap();
@@ -924,6 +967,101 @@ fn private_fixture_capture_rate() {
         60.0 * frames as f64 / elapsed, durations[durations.len()/2], durations.last().unwrap());
 }
 
+/// Independent real private-capture check for the negotiated reuse protocol.
+/// No screen-wide capture, input injection, foreground activation or provider.
+#[test]
+fn private_fixture_changed_frame_delivery() {
+    if std::env::var("FREEFALL_WINDOWS_PRIVATE_FRAME_REUSE").as_deref() != Ok("1") {
+        return;
+    }
+    use freefall_client_core::media::{self, MediaKind};
+    use freefall_client_core::transport::{Incoming, Transport, mem_pair};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetDlgItem, GetForegroundWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+        WM_GETTEXT, WM_SETTEXT,
+    };
+    win::init().unwrap();
+    let foreground = unsafe { GetForegroundWindow() };
+    let fx = fixture_with_args(&["--background-fixture"]);
+    let target = win::find_target("freefall-fixture").unwrap();
+    assert_eq!(target.pid, fx.pid);
+    let root = win::probe::windows().into_iter().find(|(_, w)| w.owner == target && w.on_screen).unwrap().0;
+    let edit = unsafe { GetDlgItem(Some(win::probe::hwnd(root)), 1) }.unwrap();
+    let backends = win::backends(Some(target), true).unwrap();
+    let mut cfg = ClientConfig::new(CLIENT_NAME);
+    cfg.mode = Mode::Background;
+    cfg.scope = CaptureScope::Private { display: 1, binding: target, name: "freefall-fixture".into() };
+    let (end, mut brain) = mem_pair();
+    let mut client = Client::new(cfg, end, backends);
+    brain.send_text(serde_json::json!({
+        "type": "session.created", "data": {"session": "qa", "brain": "fixture", "frame_reuse": true}
+    }).to_string()).unwrap();
+    client.start(Duration::from_secs(1)).unwrap();
+    let Some(Incoming::Text(create)) = brain.recv(Duration::ZERO).unwrap() else { panic!("no session create"); };
+    assert!(create.contains("frame.reuse"));
+    let mut previous_seq = 0;
+    let mut previous_time = -1.0;
+    let mut capture = || {
+        assert!(client.capture_once().unwrap(), "private frame held: {:?}", client.log);
+        let Some(Incoming::Binary(bytes)) = brain.recv(Duration::ZERO).unwrap() else { panic!("no observation"); };
+        let (kind, _, seq, payload) = media::decode(&bytes).unwrap();
+        assert_eq!(seq, previous_seq + 1);
+        if kind == MediaKind::ScreenReuse {
+            assert_eq!(payload, &previous_seq.to_be_bytes());
+        } else {
+            assert_eq!(kind, MediaKind::ScreenFrame);
+            assert_eq!(&payload[..2], &[0xff, 0xd8]);
+        }
+        let Some(Incoming::Text(meta)) = brain.recv(Duration::ZERO).unwrap() else { panic!("no frame metadata"); };
+        let meta: serde_json::Value = serde_json::from_str(&meta).unwrap();
+        assert_eq!(meta["data"]["seq"], seq);
+        let time = meta["data"]["captured"].as_f64().unwrap();
+        assert!(time > previous_time);
+        previous_time = time;
+        previous_seq = seq;
+        while brain.recv(Duration::ZERO).unwrap().is_some() {}
+        (kind, payload.to_vec())
+    };
+    let (kind, initial) = capture();
+    assert_eq!(kind, MediaKind::ScreenFrame);
+    let wait_for_reuse = |capture: &mut dyn FnMut() -> (MediaKind, Vec<u8>)| {
+        for _ in 0..15 {
+            std::thread::sleep(Duration::from_millis(100));
+            if capture().0 == MediaKind::ScreenReuse { return; }
+        }
+        panic!("unchanged private fixture never emitted an image reference");
+    };
+    wait_for_reuse(&mut capture);
+    let value: Vec<u16> = "QA changed frame".encode_utf16().chain(Some(0)).collect();
+    let mut accepted = 0;
+    assert_ne!(unsafe {
+        SendMessageTimeoutW(edit, WM_SETTEXT, WPARAM(0), LPARAM(value.as_ptr() as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, Some(&mut accepted))
+    }.0, 0);
+    assert_ne!(accepted, 0);
+    let mut buffer = [0u16; 64];
+    let mut count = 0;
+    assert_ne!(unsafe {
+        SendMessageTimeoutW(edit, WM_GETTEXT, WPARAM(buffer.len()), LPARAM(buffer.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, Some(&mut count))
+    }.0, 0);
+    assert_eq!(String::from_utf16(&buffer[..count]).unwrap(), "QA changed frame");
+    let mut observed_change = false;
+    for _ in 0..15 {
+        std::thread::sleep(Duration::from_millis(100));
+        let (kind, jpeg) = capture();
+        if kind == MediaKind::ScreenFrame && jpeg != initial {
+            observed_change = true;
+            break;
+        }
+    }
+    assert!(observed_change, "native edit never appeared in a new JPEG");
+    wait_for_reuse(&mut capture);
+    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    eprintln!("verified real private frame reuse, fresh sequence/timestamps, changed JPEG, independent native edit readback and unchanged foreground");
+}
+
 /// Opt-in only: native, nonactivating, disposable private text edits. Exercise
 /// eight-step history and independent native readback without screenshots or an
 /// external brain, and prove failed or invalidated chains cannot be reused.
@@ -990,4 +1128,146 @@ fn private_fixture_multi_step_native_undo() {
     assert_eq!(read(), "before stop");
     assert_eq!(unsafe { GetForegroundWindow() }, foreground);
     eprintln!("verified 3-step native undo, eight-step bound, independent edits, fresh chain, stop invalidation and unchanged foreground");
+}
+
+/// Real private checkbox changes, verified by HWND state rather than UIA ack.
+#[test]
+fn private_fixture_native_checkbox_undo() {
+    if std::env::var("FREEFALL_WINDOWS_PRIVATE_TOGGLE_UNDO").as_deref() != Ok("1") {
+        return;
+    }
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BM_GETCHECK, BM_SETCHECK, GetDlgItem, GetForegroundWindow, SendMessageTimeoutW,
+        SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    };
+    win::init().unwrap();
+    let foreground = unsafe { GetForegroundWindow() };
+    let fx = fixture_with_args(&["--background-fixture", "--toggle-fixture"]);
+    let target = win::find_target("freefall-fixture").unwrap();
+    assert_eq!(target.pid, fx.pid);
+    let (root, window) = win::probe::windows().into_iter()
+        .find(|(_, window)| window.owner == target && window.on_screen).unwrap();
+    let checkbox = unsafe { GetDlgItem(Some(win::probe::hwnd(root)), 4) }.unwrap();
+    let read = || {
+        let mut state = 0;
+        assert_ne!(unsafe {
+            SendMessageTimeoutW(checkbox, BM_GETCHECK, WPARAM(0), LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, Some(&mut state))
+        }.0, 0);
+        state
+    };
+    let external_set = |state| {
+        assert_ne!(unsafe {
+            SendMessageTimeoutW(checkbox, BM_SETCHECK, WPARAM(state), LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, None)
+        }.0, 0);
+        assert_eq!(read(), state);
+    };
+    let mut backends = win::backends(Some(target), true).unwrap();
+    let ax = backends.ax.as_mut();
+    let press = |ax: &mut dyn Accessibility, expected| {
+        let tree = ax.tree(target, window.rect, [440, 200]).unwrap();
+        let (table, _) = privacy::element_table(&tree, target, [440, 200]);
+        let entry = table.iter().find(|entry| entry.title.as_deref() == Some("Disposable checkbox")
+            || entry.label.as_deref() == Some("Disposable checkbox")).expect("checkbox absent");
+        assert_eq!(ax.act(target, entry, &AxAction::Press).unwrap(), "ax-press");
+        assert_eq!(read(), expected);
+    };
+    let undo = |ax: &mut dyn Accessibility, expected| {
+        assert_eq!(ax.background_text(target, BackgroundText::Undo).unwrap().unwrap(), "ax-undo-toggle");
+        assert_eq!(read(), expected);
+    };
+    assert_eq!(read(), 0);
+    press(ax, 1);
+    press(ax, 0);
+    undo(ax, 1);
+    undo(ax, 0);
+    assert!(ax.background_text(target, BackgroundText::Undo).unwrap().is_err());
+    for step in 1..=10 {
+        press(ax, step % 2);
+    }
+    for previous in (2..=9).rev() {
+        undo(ax, previous % 2);
+    }
+    assert!(ax.background_text(target, BackgroundText::Undo).unwrap().is_err());
+    assert_eq!(read(), 0);
+    press(ax, 1);
+    external_set(0);
+    assert!(ax.background_text(target, BackgroundText::Undo).unwrap().is_err());
+    assert_eq!(read(), 0);
+    press(ax, 1);
+    ax.forget_background_undo();
+    assert!(ax.background_text(target, BackgroundText::Undo).unwrap().is_err());
+    assert_eq!(read(), 1);
+    press(ax, 0);
+    let tree = ax.tree(target, window.rect, [440, 200]).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, [440, 200]);
+    let button = table.iter().find(|entry| entry.title.as_deref() == Some("Press me")).unwrap();
+    assert_eq!(ax.act(target, button, &AxAction::Press).unwrap(), "ax-press");
+    assert!(ax.background_text(target, BackgroundText::Undo).unwrap().is_err());
+    assert_eq!(read(), 0);
+    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    eprintln!("verified private checkbox toggle, 2-step undo, eight-step bound, external change refusal, Stop and unrelated action invalidation by BM_GETCHECK; foreground unchanged");
+}
+
+/// Live browser compatibility probe. Run only on a disposable Windows VM
+/// desktop, with a previously nonexistent explicit profile. A prior
+/// unselected-desktop attempt refused unverified replacement and could not
+/// establish that the active foreground remained unchanged.
+#[test]
+#[ignore = "manual isolated Windows VM browser acceptance"]
+fn alternate_desktop_private_browser_readback() {
+    let executable = std::env::var("FREEFALL_WINDOWS_BROWSER_QA_EXE").expect("explicit test browser executable");
+    let profile = PathBuf::from(std::env::var("FREEFALL_WINDOWS_BROWSER_QA_PROFILE").unwrap());
+    assert!(!profile.exists(), "browser QA requires a new disposable profile");
+    std::fs::create_dir(&profile).unwrap();
+    win::init().unwrap();
+    let _bootstrap = fixture_with_args(&["--background-fixture", "--fixture-position=1800,900"]);
+    let fixture = profile.join("fixture.html");
+    std::fs::write(&fixture, r#"<!doctype html>
+<html><head><title>WinFall local browser fixture</title></head>
+<body><label>QA editable field <input aria-label="QA editable field" value="original"></label>
+<script>document.querySelector('input').addEventListener('input', event => {
+  document.title = 'WinFall QA value ' + event.target.value;
+});</script></body></html>"#).unwrap();
+    let url = format!("file:///{}", fixture.to_string_lossy().replace('\\', "/"));
+    let browser = Proc(Command::new(PathBuf::from(executable))
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg(format!("--app={url}"))
+        .args(["--no-first-run", "--no-default-browser-check", "--disable-sync",
+            "--disable-background-networking", "--disable-component-update",
+            "--host-resolver-rules=MAP * ~NOTFOUND", "--force-renderer-accessibility"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().expect("launch isolated browser"));
+    let pid = browser.0.id();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut ax = win::ax::WinAx::new(true).unwrap();
+    let (target, region, entry) = loop {
+        let windows = win::probe::windows();
+        let matches: Vec<_> = windows.iter().filter(|(_, window)| window.on_screen && window.owner.pid == pid).collect();
+        if matches.len() == 1 {
+            let target = matches[0].1.owner;
+            let region = matches[0].1.rect;
+            if let Ok(tree) = ax.tree(target, region, [1280, 800]) {
+                let (table, _) = privacy::element_table(&tree, target, [1280, 800]);
+                if let Some(entry) = table.into_iter().find(|entry| {
+                    entry.value.as_deref() == Some("original")
+                        && (entry.title.as_deref() == Some("QA editable field") || entry.label.as_deref() == Some("QA editable field"))
+                }) {
+                    break (target, region, entry);
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "isolated browser did not expose an eligible uniquely owned local fixture input");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(target.pid, pid);
+    assert_eq!(ax.act(target, &entry, &AxAction::Insert(" QA".into())).unwrap(), "ax-value");
+    let mut independent = win::ax::WinAx::new(true).unwrap();
+    let tree = independent.tree(target, region, [1280, 800]).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, [1280, 800]);
+    assert!(table.iter().any(|entry| entry.value.as_deref() == Some("original QA")
+        && (entry.title.as_deref() == Some("QA editable field") || entry.label.as_deref() == Some("QA editable field"))));
+    eprintln!("isolated browser actual local HTML input mutation independently read back from a new UIA tree");
 }

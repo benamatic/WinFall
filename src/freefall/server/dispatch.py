@@ -15,11 +15,13 @@ from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..decide.local import LocalDecider
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
+from .effects import exact_replacement_request
 
 
 def target(cmd, frame):
@@ -33,6 +35,17 @@ def target(cmd, frame):
         x=a.get("x", a.get("x1")),
         y=a.get("y", a.get("y1")),
         display=frame.meta.get("display", 0),
+    )
+
+
+def capture_scope(frame):
+    """The accepted private capture mapping, never any pixels or app values."""
+    region = frame.meta.get("region")
+    if frame.meta.get("meta_received") is not True or not isinstance(region, (list, tuple)) or len(region) != 4:
+        return None
+    return (
+        frame.width, frame.height, tuple(region), frame.meta.get("display"),
+        frame.meta.get("scale"), frame.meta.get("windows"), frame.meta.get("hold_generation"),
     )
 
 
@@ -82,18 +95,20 @@ def crop_png(frame, a):
 READS_ITS_FRAME = frozenset({"inspect"})
 
 
-def stale(cmd, frame, latest, now, *, grace_s=1.5):
+def stale(cmd, frame, latest, now, *, grace_s=1.5, windows_scope=False):
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
     if cmd.verb in READS_ITS_FRAME:
         return False  # posts no input; its zoom comes from the turn's own frame (public #938)
     point = target(cmd, frame)
-    if not point or latest is frame or now - frame.t <= grace_s:
+    if not point or latest is frame:
+        return False
+    if latest is None or (windows_scope and Brain._capture_geometry_changed(frame, latest)):
+        return True
+    if now - frame.t <= grace_s:
         return False
     if (frame.width, frame.height, frame.meta.get("display")) != (
-        latest.width,
-        latest.height,
-        latest.meta.get("display"),
+        latest.width, latest.height, latest.meta.get("display"),
     ):
         return True
     if frame.jpeg == latest.jpeg:
@@ -355,7 +370,8 @@ class WireSink(Executor):
             return ExecResult(cmd, error=s.held_message())
         # A fresh frame can arrive during the label send. Check the original
         # command target at the last await before it is posted.
-        if stale(cmd, frame, s.ring.newest(), s.clock.now(), grace_s=0 if waited else 1.5):
+        if stale(cmd, frame, s.ring.newest(), s.clock.now(), grace_s=0 if waited else 1.5,
+                 windows_scope=s.platform == "windows"):
             return ExecResult(cmd, error="stale_target")
         sent_early = self.early_plan is not None and not self.early_plan.committed
         if sent_early:
@@ -367,7 +383,12 @@ class WireSink(Executor):
             # acknowledgement is lost. Spend the interval before sending.
             s.last_action_admitted = s.clock.now()
         s.sent_cmd_id = s.cmd_id
-        s.effects.sent(s.cmd_id, s.current, s.generation, s.mode, frame.seq, cmd.verb, early=sent_early)
+        exact_replacement = False
+        if cmd.verb == "type" and s.platform == "windows" and s.owner and s.private_capture and mode == "background":
+            task = s.tasks.get(s.current) if s.current is not None else None
+            exact_replacement = task is not None and exact_replacement_request(task.title, cmd.args["text"])
+        s.effects.sent(s.cmd_id, s.current, s.generation, s.mode, frame.seq, cmd.verb,
+                       early=sent_early, exact_replacement=exact_replacement, scope=capture_scope(frame))
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
@@ -460,6 +481,32 @@ class SessionBrain(Brain):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
 
+    def _native_completion_effect(self):
+        s = self.executor.s
+        # Exact native readback is scoped to a single current private task.
+        if (s.platform != "windows" or not s.owner or not s.private_capture or s.mode != "background"
+                or s.current is None):
+            return None
+        status = (
+            "verified_undo" if self.task.strip().casefold().rstrip(".!") in {
+                "undo the last text replacement", "undo last text replacement",
+            } else "verified_replacement"
+        )
+        return s.effects.native_completion_effect(s.current, s.generation, status)
+
+    def _native_completion(self, frame):
+        s = self.executor.s
+        effect = self._native_completion_effect()
+        if effect is None:
+            return False
+        return (
+            effect.scope is not None and effect.scope == capture_scope(frame)
+            and s.frame_hold(frame) is None and frame is s.ring.newest()
+            and frame.meta.get("meta_received") is True
+            and s.effects.native_completion_verified(s.current, s.generation, effect.status,
+                                                       frame.seq, frame.meta.get("captured"))
+        )
+
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
         another app is in front, or before the first report."""
@@ -540,6 +587,15 @@ class SessionBrain(Brain):
         return el
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
+        if (cmd.verb in MUTATING and type(self.decider) is LocalDecider
+                and self._native_completion_effect() is not None and not self._releasing):
+            # The native operation already proved the exact requested write.
+            # A pending fresh observation cannot justify another mutation.
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            self.feedback.append("Exact native readback succeeded; further input is skipped while completion is checked.")
+            return
         early = self.executor.early_plan
         if early is not None and not await early.dispatch(cmd):
             self._not_run(cmd)

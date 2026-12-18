@@ -59,6 +59,7 @@ fn brain_urls_proofs_and_secret_text_never_cross_the_boundary() {
         provider_local: None,
         decider: Some("decider".into()),
         stt: Some("local".into()),
+        frame_reuse: None,
         voice_local: Some(true),
         owner_proof: Some("owner-proof-secret".into()),
     });

@@ -14,12 +14,18 @@
 //! password field.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Accessibility, AxAction, BackgroundText};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Ole::{
+    SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayGetVartype,
+};
+use windows::Win32::System::Variant::VT_I4;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
@@ -31,7 +37,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    BM_GETCHECK, BS_AUTOCHECKBOX, BS_TYPEMASK, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW,
+    SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+};
 use windows::core::{BSTR, Interface};
 
 use super::input::NativeEdit;
@@ -57,6 +66,33 @@ const _: () = {
 /// Bounds of one read, so a huge app cannot stall the session.
 const MAX_NODES: usize = 3000;
 const MAX_DEPTH: usize = 40;
+
+// A UIA provider may acknowledge SetValue before publishing the new value.
+// Read back at most seven times, and only while it still reports the original
+// value. The normal immediate-success path has no settle delay.
+const VALUE_READBACK_ATTEMPTS: usize = 7;
+const VALUE_READBACK_BUDGET: Duration = Duration::from_millis(250);
+const VALUE_READBACK_INTERVAL: Duration = Duration::from_millis(40);
+
+fn confirm_element_value(
+    before: &str,
+    expected: &str,
+    mut read: impl FnMut() -> Result<String, String>,
+    mut wait: impl FnMut() -> bool,
+) -> Result<(), String> {
+    for attempt in 0..VALUE_READBACK_ATTEMPTS {
+        let actual = read()?;
+        if actual == expected {
+            return Ok(());
+        }
+        // A third value is an unexpected mutation, not an old snapshot of
+        // the field. Never wait it out or overwrite it.
+        if actual != before || attempt + 1 == VALUE_READBACK_ATTEMPTS || !wait() {
+            break;
+        }
+    }
+    Err("replacement_unverified: element value did not match".into())
+}
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
@@ -100,6 +136,14 @@ struct UndoRecord {
     target: TargetBinding,
     before: String,
     after: String,
+}
+
+struct ToggleUndo {
+    element: IUIAutomationElement,
+    hwnd: HWND,
+    target: TargetBinding,
+    before: i32,
+    after: i32,
 }
 
 enum TextMethod {
@@ -159,6 +203,7 @@ pub struct WinAx {
     last: Vec<UiaElement>,
     selection: Option<SelectionState>,
     undo: VecDeque<UndoRecord>,
+    toggle_undo: VecDeque<ToggleUndo>,
     private_target: Option<TargetBinding>,
 }
 
@@ -197,6 +242,7 @@ impl WinAx {
                 last: Vec::new(),
                 selection: None,
                 undo: VecDeque::new(),
+                toggle_undo: VecDeque::new(),
                 private_target: if background { target } else { None },
             })
         }
@@ -413,6 +459,7 @@ impl WinAx {
     }
 
     fn replace_selection(&mut self, target: TargetBinding, replacement: &str) -> Result<&'static str, String> {
+        self.toggle_undo.clear();
         let previous = self.selection.take();
         // An ambiguous provider write must not be retried as a raw append.
         self.selection = Some(SelectionState::Failed);
@@ -512,6 +559,9 @@ impl WinAx {
 
     fn undo_replacement(&mut self, target: TargetBinding) -> Result<&'static str, String> {
         self.selection = None;
+        if !self.toggle_undo.is_empty() {
+            return self.undo_toggle(target);
+        }
         // A stale identity, value mismatch, Stop, or uncertain undo discards
         // the entire chain. Only a verified restoration exposes the next step.
         let mut previous = std::mem::take(&mut self.undo);
@@ -556,6 +606,114 @@ impl WinAx {
         Ok("ax-undo")
     }
 
+    /// Only a standard auto-checkbox has a known two-state transition. Do not
+    /// infer reversibility for custom, three-state or virtualized controls.
+    fn checkbox_handle(element: &IUIAutomationElement) -> Option<HWND> {
+        let hwnd = unsafe { element.CurrentNativeWindowHandle() }.ok()?;
+        if hwnd.0.is_null() || !probe::class_name(hwnd).eq_ignore_ascii_case("button") {
+            return None;
+        }
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as i32;
+        (style & BS_TYPEMASK == BS_AUTOCHECKBOX).then_some(hwnd)
+    }
+
+    fn checkbox_state(
+        &self,
+        element: &IUIAutomationElement,
+        hwnd: HWND,
+        target: TargetBinding,
+    ) -> Result<(IUIAutomationTogglePattern, i32), String> {
+        let invalid = || "toggle_unverified: checkbox identity or state changed".to_string();
+        if self.private_target != Some(target)
+            || probe::start_time(target.pid) != Some(target.start_time)
+            || probe::owner_of(hwnd).0 != target.pid
+            || Self::checkbox_handle(element) != Some(hwnd)
+            || unsafe { element.CurrentProcessId() }.ok() != Some(target.pid as i32)
+            || !unsafe { element.CurrentIsPassword() }.is_ok_and(|v| !v.as_bool())
+            || !unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
+            || !unsafe { element.CurrentControlType() }.is_ok_and(|v| v.0 == uia::control::CHECK_BOX)
+        {
+            return Err(invalid());
+        }
+        let current = unsafe { self.uia.ElementFromHandle(hwnd) }.map_err(|_| invalid())?;
+        if !unsafe { self.uia.CompareElements(element, &current) }.is_ok_and(|v| v.as_bool()) {
+            return Err(invalid());
+        }
+        let pattern = unsafe { element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
+            .map_err(|_| invalid())?;
+        let state = unsafe { pattern.CurrentToggleState() }.map_err(|_| invalid())?.0;
+        let mut native = 0;
+        let read = unsafe {
+            SendMessageTimeoutW(hwnd, BM_GETCHECK, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, Some(&mut native))
+        };
+        if !matches!(state, 0 | 1) || read.0 == 0 || native != state as usize {
+            return Err(invalid());
+        }
+        Ok((pattern, state))
+    }
+
+    fn toggle_checkbox(
+        &mut self,
+        element: IUIAutomationElement,
+        hwnd: HWND,
+        target: TargetBinding,
+    ) -> Result<&'static str, String> {
+        self.undo.clear();
+        // An uncertain action discards the chain, even if the provider reports success.
+        let mut history = std::mem::take(&mut self.toggle_undo);
+        let foreground = unsafe { GetForegroundWindow() };
+        let (pattern, before) = self.checkbox_state(&element, hwnd, target)?;
+        if crate::persistent::shell_interrupt_pending() || unsafe { GetForegroundWindow() } != foreground {
+            return Err("input interrupted before verified checkbox toggle".into());
+        }
+        unsafe { pattern.Toggle() }.map_err(err("toggle checkbox"))?;
+        let (_, after) = self.checkbox_state(&element, hwnd, target)?;
+        if after != 1 - before || unsafe { GetForegroundWindow() } != foreground
+            || crate::persistent::shell_interrupt_pending()
+        {
+            return Err("toggle_unverified: checkbox did not reach the expected state".into());
+        }
+        if !history.back().is_some_and(|previous| {
+            previous.target == target && previous.hwnd == hwnd && previous.after == before
+                && unsafe { self.uia.CompareElements(&previous.element, &element) }.is_ok_and(|same| same.as_bool())
+        }) {
+            history.clear();
+        }
+        history.push_back(ToggleUndo { element, hwnd, target, before, after });
+        while history.len() > MAX_PRIVATE_UNDO_STEPS {
+            history.pop_front();
+        }
+        self.toggle_undo = history;
+        Ok("ax-press")
+    }
+
+    fn undo_toggle(&mut self, target: TargetBinding) -> Result<&'static str, String> {
+        let mut history = std::mem::take(&mut self.toggle_undo);
+        let record = history.pop_back().ok_or("undo_unavailable: no verified checkbox toggle")?;
+        if record.target != target {
+            return Err("undo_stale: checkbox target changed".into());
+        }
+        let foreground = unsafe { GetForegroundWindow() };
+        let (pattern, state) = self.checkbox_state(&record.element, record.hwnd, target)
+            .map_err(|_| "undo_stale: checkbox identity or state unavailable")?;
+        if state != record.after || unsafe { GetForegroundWindow() } != foreground {
+            return Err("undo_stale: checkbox state or foreground changed".into());
+        }
+        if crate::persistent::shell_interrupt_pending() {
+            return Err("input interrupted by shell stop".into());
+        }
+        unsafe { pattern.Toggle() }.map_err(err("undo checkbox toggle"))?;
+        let (_, restored) = self.checkbox_state(&record.element, record.hwnd, target)
+            .map_err(|_| "undo_unavailable: checkbox readback failed")?;
+        if restored != record.before || unsafe { GetForegroundWindow() } != foreground
+            || crate::persistent::shell_interrupt_pending()
+        {
+            return Err("undo_unavailable: checkbox restoration could not be verified".into());
+        }
+        self.toggle_undo = history;
+        Ok("ax-undo-toggle")
+    }
+
     fn patterns(e: &IUIAutomationElement) -> Patterns {
         // SAFETY: pattern queries on a live element; failures mean "not supported".
         unsafe {
@@ -582,6 +740,145 @@ impl WinAx {
             }
         }
     }
+
+    fn element_runtime_id(element: &IUIAutomationElement) -> Result<Vec<i32>, String> {
+        // UIA supplies an owned one-dimensional SAFEARRAY of integers.
+        // Validate its representation and length before copying any element.
+        let id = unsafe { element.GetRuntimeId() }.map_err(err("element runtime identity"))?;
+        if id.is_null() {
+            return Err("replacement_unverified: element runtime identity unavailable".into());
+        }
+        let result = (|| {
+            if unsafe { SafeArrayGetDim(id) } != 1 || unsafe { SafeArrayGetVartype(id) }.ok() != Some(VT_I4) {
+                return Err("replacement_unverified: invalid element runtime identity".into());
+            }
+            let lower = unsafe { SafeArrayGetLBound(id, 1) }.map_err(err("runtime identity bounds"))?;
+            let upper = unsafe { SafeArrayGetUBound(id, 1) }.map_err(err("runtime identity bounds"))?;
+            if !(1..=64).contains(&(i64::from(upper) - i64::from(lower) + 1)) {
+                return Err("replacement_unverified: invalid element runtime identity length".into());
+            }
+            let mut runtime = Vec::new();
+            for index in lower..=upper {
+                let mut value = 0i32;
+                unsafe { SafeArrayGetElement(id, &index, (&mut value as *mut i32).cast()) }
+                    .map_err(err("runtime identity read"))?;
+                runtime.push(value);
+            }
+            Ok(runtime)
+        })();
+        // The API allocates the array even if the contents fail validation.
+        let _ = unsafe { SafeArrayDestroy(id) };
+        result
+    }
+
+    fn check_value_target(
+        element: &IUIAutomationElement,
+        target: TargetBinding,
+        control_type: i32,
+        foreground: Option<HWND>,
+        runtime_id: &[i32],
+    ) -> Result<(), String> {
+        if crate::persistent::shell_interrupt_pending() {
+            return Err("input interrupted by shell stop".into());
+        }
+        if probe::start_time(target.pid) != Some(target.start_time)
+            || unsafe { element.CurrentProcessId() }.ok() != Some(target.pid as i32)
+            || !unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
+            || !unsafe { element.CurrentControlType() }.is_ok_and(|v| v.0 == control_type)
+            || !unsafe { element.CurrentIsPassword() }.is_ok_and(|v| !v.as_bool())
+            || Self::element_runtime_id(element)? != runtime_id
+            || foreground.is_some_and(|window| unsafe { GetForegroundWindow() } != window)
+        {
+            return Err("replacement_unverified: element identity, secure-field status or foreground changed".into());
+        }
+        if crate::persistent::shell_interrupt_pending() {
+            return Err("input interrupted by shell stop".into());
+        }
+        Ok(())
+    }
+
+    fn read_element_value(
+        element: &IUIAutomationElement,
+        target: TargetBinding,
+        control_type: i32,
+        foreground: Option<HWND>,
+        runtime_id: &[i32],
+    ) -> Result<String, String> {
+        Self::check_value_target(element, target, control_type, foreground, runtime_id)?;
+        let pattern = unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            .map_err(err("value readback pattern"))?;
+        if !unsafe { pattern.CurrentIsReadOnly() }.is_ok_and(|v| !v.as_bool()) {
+            return Err("bad_command: the field is read-only".into());
+        }
+        let value = unsafe { pattern.CurrentValue() }.map_err(err("value readback"))?.to_string();
+        Self::check_value_target(element, target, control_type, foreground, runtime_id)?;
+        Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod value_readback_tests {
+    use super::*;
+
+    #[test]
+    fn immediate_expected_value_never_waits() {
+        let result = confirm_element_value("old", "new", || Ok("new".into()), || panic!("unexpected wait"));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn original_then_expected_value_is_verified() {
+        let mut values = ["old", "old", "new"].into_iter();
+        let mut waits = 0;
+        let result = confirm_element_value(
+            "old",
+            "new",
+            || Ok(values.next().unwrap().into()),
+            || { waits += 1; true },
+        );
+        assert!(result.is_ok());
+        assert_eq!(waits, 2);
+        assert!(values.next().is_none());
+    }
+
+    #[test]
+    fn unexpected_third_value_refuses_immediately() {
+        let result = confirm_element_value("old", "new", || Ok("unrelated".into()), || panic!("must not wait"));
+        assert!(result.unwrap_err().starts_with("replacement_unverified"));
+    }
+
+    #[test]
+    fn unchanged_value_refuses_at_attempt_or_time_bound() {
+        let mut reads = 0;
+        let result = confirm_element_value("old", "new", || { reads += 1; Ok("old".into()) }, || true);
+        assert!(result.is_err());
+        assert_eq!(reads, VALUE_READBACK_ATTEMPTS);
+
+        let mut reads = 0;
+        let result = confirm_element_value("old", "new", || { reads += 1; Ok("old".into()) }, || false);
+        assert!(result.is_err());
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn readback_stop_or_identity_drift_propagates_without_more_reads() {
+        for error in ["input interrupted by shell stop", "replacement_unverified: element identity changed"] {
+            let mut reads = 0;
+            let mut waits = 0;
+            let result = confirm_element_value(
+                "old",
+                "new",
+                || {
+                    reads += 1;
+                    if reads == 1 { Ok("old".into()) } else { Err(error.into()) }
+                },
+                || { waits += 1; true },
+            );
+            assert_eq!(result.unwrap_err(), error);
+            assert_eq!(reads, 2);
+            assert_eq!(waits, 1);
+        }
+    }
 }
 
 fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
@@ -599,7 +896,10 @@ impl Accessibility for WinAx {
         operation: BackgroundText<'_>,
     ) -> Option<Result<&'static str, String>> {
         match operation {
-            BackgroundText::SelectAll => Some(self.select_all(target)),
+            BackgroundText::SelectAll => {
+                self.toggle_undo.clear();
+                Some(self.select_all(target))
+            }
             BackgroundText::Undo => Some(self.undo_replacement(target)),
             BackgroundText::Type(text) if self.selection.is_some() => Some(self.replace_selection(target, text)),
             // An element command has a separate table binding. Do not
@@ -619,6 +919,7 @@ impl Accessibility for WinAx {
 
     fn forget_background_undo(&mut self) {
         self.undo.clear();
+        self.toggle_undo.clear();
     }
 
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
@@ -663,8 +964,11 @@ impl Accessibility for WinAx {
             .clone();
         let live = self.store.get(found.handle).ok_or("stale_target")?.clone();
         let mut e = found;
+        let foreground = self.background.then(|| unsafe { GetForegroundWindow() });
         if probe::start_time(target.pid) != Some(target.start_time)
             || unsafe { live.CurrentProcessId() }.ok() != Some(target.pid as i32)
+            || !unsafe { live.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
+            || !unsafe { live.CurrentControlType() }.is_ok_and(|v| v.0 == e.control_type)
             || unsafe { live.CurrentIsPassword() }.map(|v| v.as_bool()).unwrap_or(true)
         {
             return Err("stale_target: element ownership or secure-field status changed".into());
@@ -672,19 +976,13 @@ impl Accessibility for WinAx {
         e.patterns = Self::patterns(&live);
         // The current text, to append to (never read for a password field:
         // plan_act refuses those before anything is read or written).
-        let current = if matches!(action, AxAction::Insert(_)) && !e.is_password {
-            // SAFETY: ValuePattern on a live, non-password element of the target.
-            unsafe {
-                let p = live
-                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .ok();
-                if let Some(p) = &p
-                    && p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true)
-                {
-                    return Err("bad_command: the field is read-only".into());
-                }
-                p.and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string())
-            }
+        let runtime_id = if matches!(action, AxAction::Insert(_)) && !e.is_password && e.patterns.value {
+            Some(Self::element_runtime_id(&live)?)
+        } else {
+            None
+        };
+        let current = if let Some(id) = &runtime_id {
+            Some(Self::read_element_value(&live, target, e.control_type, foreground, id)?)
         } else {
             None
         };
@@ -692,6 +990,25 @@ impl Accessibility for WinAx {
             return Err("input interrupted by shell stop".into());
         }
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        if self.private_target == Some(target)
+            && matches!(action, AxAction::Press)
+            && e.control_type == uia::control::CHECK_BOX
+            && e.patterns.toggle
+            && let Some(hwnd) = Self::checkbox_handle(&live)
+        {
+            return self.toggle_checkbox(live, hwnd, target);
+        }
+        // Other element mutations can affect the recorded controls. Do not
+        // preserve an undo chain across a different kind of element action.
+        self.toggle_undo.clear();
+        self.undo.clear();
+        if let UiaAct::SetValue(_) = &act {
+            let before = current.as_deref().ok_or("replacement_unverified: original value unavailable")?;
+            let id = runtime_id.as_deref().ok_or("replacement_unverified: element identity unavailable")?;
+            if Self::read_element_value(&live, target, e.control_type, foreground, id)? != before {
+                return Err("replacement_unverified: field changed before write".into());
+            }
+        }
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {
@@ -718,21 +1035,22 @@ impl Accessibility for WinAx {
         }
         .map_err(err("act"))?;
         if let UiaAct::SetValue(expected) = &act {
-            if probe::start_time(target.pid) != Some(target.start_time)
-                || unsafe { live.CurrentProcessId() }.ok() != Some(target.pid as i32)
-                || unsafe { live.CurrentIsPassword() }.map(|v| v.as_bool()).unwrap_or(true)
-            {
-                return Err("replacement_unverified: element ownership or secure-field status changed".into());
-            }
-            let actual = unsafe {
-                live.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .and_then(|p| p.CurrentValue())
-            }
-            .map_err(err("value readback"))?
-            .to_string();
-            if actual != *expected {
-                return Err("replacement_unverified: element value did not match".into());
-            }
+            let before = current.as_deref().ok_or("replacement_unverified: original value unavailable")?;
+            let id = runtime_id.as_deref().ok_or("replacement_unverified: element identity unavailable")?;
+            let deadline = Instant::now() + VALUE_READBACK_BUDGET;
+            confirm_element_value(
+                before,
+                expected,
+                || Self::read_element_value(&live, target, e.control_type, foreground, id),
+                || {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() || crate::persistent::shell_interrupt_pending() {
+                        return false;
+                    }
+                    std::thread::sleep(remaining.min(VALUE_READBACK_INTERVAL));
+                    Instant::now() < deadline
+                },
+            )?;
         }
         Ok(act.via())
     }

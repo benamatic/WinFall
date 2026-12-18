@@ -88,3 +88,113 @@ def test_dropped_jpeg_is_not_reused(session):
         session.media(packet(2, jpeg))
     assert decode.call_count == 1
     assert session.ring.newest().changed
+
+
+
+def reuse_packet(seq, previous):
+    return HEADER.pack(4, seq / 4, seq) + previous.to_bytes(4, "big")
+
+
+async def reuse_metadata(session, seq, **changes):
+    data = {"seq": seq, "display": 1, "width": 80, "height": 60,
+            "scale": 1.0, "captured": seq / 4 - 0.01}
+    data.update(changes)
+    await session.receive(json.dumps({"type": "media.frame.meta", "data": data}))
+
+
+def test_negotiated_screen_reuse_is_fresh_only_after_metadata(session):
+    async def run():
+        jpeg = encode_jpeg(Image.new("RGB", (80, 60)))
+        session.media(packet(1, jpeg))
+        await reuse_metadata(session, 1)
+        with pytest.raises(ValueError, match="reference"):
+            session.media(reuse_packet(2, 1))
+        session.frame_reuse = True
+        session.media(reuse_packet(2, 1))
+        assert session.ring.seq == 1 and session.frame_hold() is not None
+        await reuse_metadata(session, 2)
+        first, second = session.ring.latest(2)
+        assert second.jpeg is first.jpeg and second.seq == 2
+        assert second.t >= first.t and second.meta["captured"] > first.meta["captured"]
+        assert not second.changed and session.ring.changes == 1
+        assert session.frame_hold() is None
+        with pytest.raises(ValueError, match="reference"):
+            session.media(reuse_packet(3, 1))
+        # Changed images still arrive as ordinary JPEGs.
+        changed = encode_jpeg(Image.new("RGB", (80, 60), "blue"))
+        session.media(packet(3, changed))
+        await reuse_metadata(session, 3)
+        assert session.ring.newest().changed and session.ring.changes == 2
+
+    asyncio.run(run())
+
+
+def test_screen_reuse_requires_full_recovery_after_hold(session):
+    async def run():
+        jpeg = encode_jpeg(Image.new("RGB", (80, 60)))
+        session.frame_reuse = True
+        session.media(packet(1, jpeg))
+        await reuse_metadata(session, 1)
+        session.note_frames_held("secure scan")
+        with pytest.raises(ValueError, match="reference"):
+            session.media(reuse_packet(2, 1))
+        session.note_frames_held(None)
+        with pytest.raises(ValueError, match="reference"):
+            session.media(reuse_packet(2, 1))
+        session.media(packet(2, jpeg))
+        await reuse_metadata(session, 2)
+        session.media(reuse_packet(3, 2))
+        with pytest.raises(ValueError, match="capture time"):
+            await reuse_metadata(session, 3, captured=0.1)
+        assert session.ring.seq == 2 and session.frame_hold() is not None
+
+    asyncio.run(run())
+
+
+
+@pytest.mark.parametrize("bad_metadata", [
+    {"seq": 3}, {"width": 81}, {"display": 2}, {"scale": 2.0},
+    {"region": [0, 0, 80, 60]}, {"captured": 0.24}, {"captured": 1.0},
+])
+def test_reference_requires_matching_fresh_metadata_before_resync(session, bad_metadata):
+    async def run():
+        from freefall.capture.ring import shows_after
+        jpeg = encode_jpeg(Image.new("RGB", (80, 60)))
+        session.frame_reuse = True
+        session.media(packet(1, jpeg))
+        await reuse_metadata(session, 1)
+        session.media(reuse_packet(2, 1))
+        assert not shows_after(session.ring.newest(), -1.0, 0.3)
+        assert session.frame_hold() is not None
+        data = {"seq": 2, "display": 1, "width": 80, "height": 60,
+                "scale": 1.0, "captured": 0.49} | bad_metadata
+        with pytest.raises(ValueError, match="frame reuse"):
+            await session.receive(json.dumps({"type": "media.frame.meta", "data": data}))
+        assert session.ring.seq == 1 and session.frame_hold() is not None
+        session.media(packet(3, jpeg))
+        await reuse_metadata(session, 3)
+        assert session.ring.seq == 3 and session.frame_hold() is None
+        assert shows_after(session.ring.newest(), -1.0, 0.3)
+
+    asyncio.run(run())
+
+
+def test_reference_interleaved_with_hold_cannot_be_revived_by_late_metadata(session):
+    async def run():
+        jpeg = encode_jpeg(Image.new("RGB", (80, 60)))
+        session.frame_reuse = True
+        session.media(packet(1, jpeg))
+        await reuse_metadata(session, 1)
+        session.media(reuse_packet(2, 1))
+        session.note_frames_held("secure scan")
+        session.note_frames_held(None)
+        await reuse_metadata(session, 2)
+        assert session.ring.seq == 1
+        assert session.frame_hold() is not None
+        session.media(packet(3, jpeg))
+        await reuse_metadata(session, 3)
+        session.media(reuse_packet(4, 3))
+        await reuse_metadata(session, 4)
+        assert session.ring.seq == 4 and session.frame_hold() is None
+
+    asyncio.run(run())

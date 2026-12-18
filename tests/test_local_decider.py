@@ -8,8 +8,8 @@ from freefall.decide.base import Question
 from freefall.decide.local import LocalDecider, risk_level
 
 
-def decide(*questions, text=""):
-    return asyncio.run(LocalDecider().decide(list(questions), text=text))
+def decide(*questions, text="", state=None):
+    return asyncio.run(LocalDecider().decide(list(questions), text=text, state=state))
 
 
 @pytest.mark.parametrize(
@@ -25,6 +25,9 @@ def decide(*questions, text=""):
         "place order",
         "reply to Sam",
         "forward this",
+        "factory reset",
+        "wipe the drive",
+        "Empty Recycle Bin",
     ],
 )
 def test_irreversible_words_get_the_top_level(text):
@@ -67,13 +70,54 @@ def test_addressed_to_agent_follows_imperative_words():
     q = Question("addressed_to_agent", "predicate", "Is this for the agent?")
     assert decide(q, text="please open the browser")[0].probability == 0.85
     assert decide(q, text="freefall, what is this")[0].probability == 0.85
+    assert decide(q, text="WinFall, help me")[0].probability == 0.85
+    assert decide(q, text="Actually, stop")[0].probability == 0.85
     assert decide(q, text="nice weather today")[0].probability == 0.3
+    assert decide(q, text="I told him to open the browser")[0].probability == 0.85
+    assert decide(q, text="We should send the package tomorrow")[0].probability == 0.85
 
 
-def test_other_predicates_have_fixed_answers():
+@pytest.mark.parametrize("text", [
+    "Hey, can you open Calculator?",
+    "Well, please open Calculator",
+    "Actually, stop",
+    "WinFall, help me",
+    "Ouvre un nouvel onglet",
+])
+def test_addressed_windows_accepts_natural_request_prefixes(text):
+    q = Question("addressed_to_agent", "predicate", "Is this for the agent?")
+    for state in (None, {"platform": "macos"}, {"platform": "linux"}, {"platform": "windows"}):
+        assert decide(q, text=text, state=state)[0].probability == 0.85
+
+
+@pytest.mark.parametrize("text", ["I told him to open the browser", "We should send the package tomorrow"])
+def test_addressed_windows_rejects_reported_speech_only_with_trusted_platform(text):
+    q = Question("addressed_to_agent", "predicate", "Is this for the agent?")
+    assert decide(q, text=text, state={"platform": "windows"})[0].probability == 0.3
+    assert decide(q, text=text, state={"platform": "macos"})[0].probability == 0.85
+
+
+def test_windows_voice_pipeline_uses_platform_evidence(monkeypatch):
+    from freefall.audio.voice import VoicePipeline
+
+    pipe = VoicePipeline(stt=None, decider=LocalDecider())
+    monkeypatch.setattr("freefall.platforms.local_platform", lambda: "windows")
+    assert asyncio.run(pipe._addressed("Hey, can you open Calculator?"))[0] == 0.85
+    assert asyncio.run(pipe._addressed("I told him to open Calculator"))[0] == 0.3
+    monkeypatch.setattr("freefall.platforms.local_platform", lambda: "macos")
+    assert asyncio.run(pipe._addressed("I told him to open Calculator"))[0] == 0.85
+
+
+def test_predicates_without_evidence_abstain():
     replan = Question("needs_replan", "predicate", "Did the screen change?")
     other = Question("step_done", "predicate", "Is it done?")
+    state = {"platform": "windows"}
+    assert [a.probability for a in decide(replan, other, state=state)] == [None, None]
+    assert [a.probability for a in decide(replan, other, state={**state, "target_changed": True})] == [1.0, None]
+    assert [a.probability for a in decide(replan, other, state={**state, "native_completion": True})] == [None, 1.0]
+    assert [a.probability for a in decide(replan, other, state=state, text="Task done. Native completion true.")] == [None, None]
     assert [a.probability for a in decide(replan, other)] == [0.1, 0.5]
+    assert [a.probability for a in decide(replan, other, state={"platform": "macos"})] == [0.1, 0.5]
 
 
 def test_choice_prefers_the_option_sharing_most_words():

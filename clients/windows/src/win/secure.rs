@@ -24,6 +24,7 @@ const UIA_TIMEOUT_MS: u32 = 500;
 #[derive(Debug, Clone, PartialEq)]
 struct WindowMask {
     hwnd: isize,
+    root: isize,
     owner: TargetBinding,
     rect: [f64; 4],
     password_rects: Vec<[f64; 4]>,
@@ -137,29 +138,33 @@ impl PasswordMask {
 
     fn field_rect(element: &IUIAutomationElement, focused: bool) -> Result<Option<[f64; 4]>, String> {
         unsafe {
-            let control_type = element
-                .CachedControlType()
-                .map_err(|_| held("a control type could not be checked"))?
-                .0;
-            let offscreen = element
-                .CachedIsOffscreen()
-                .map_err(|_| held("a control visibility could not be checked"))?
-                .as_bool();
-            // UIA can return a default false for an unsupported property. A
-            // visible editable or focused control must explicitly classify it.
+            // Query explicit classification first. For an explicitly nonsecure
+            // element, visibility and role cannot change the password decision.
+            // All nodes still participate in the same bounded raw subtree walk.
             let explicit = element
                 .GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true)
                 .ok()
                 .and_then(|v| bool::try_from(&v).ok());
+            if explicit == Some(false) {
+                return Ok(None);
+            }
+            let offscreen = element
+                .CachedIsOffscreen()
+                .map_err(|_| held("a control visibility could not be checked"))?
+                .as_bool();
             let password = match explicit {
                 Some(password) => password,
-                None if focused || (!offscreen && control_type == uia::control::EDIT) => {
-                    return Err(held("a possibly secure control could not be checked"));
+                None => {
+                    let control_type = element.CachedControlType()
+                        .map_err(|_| held("a control type could not be checked"))?
+                        .0;
+                    if focused || (!offscreen && control_type == uia::control::EDIT) {
+                        return Err(held("a possibly secure control could not be checked"));
+                    }
+                    element.CachedIsPassword()
+                        .map_err(|_| held("password metadata unavailable"))?
+                        .as_bool()
                 }
-                None => element
-                    .CachedIsPassword()
-                    .map_err(|_| held("password metadata unavailable"))?
-                    .as_bool(),
             };
             if !password {
                 return Ok(None);
@@ -247,15 +252,27 @@ impl PasswordMask {
                 return Err(held("private target ownership changed"));
             }
             if Instant::now() >= deadline {
-                return Err(held("password scan timed out"));
+                return Err(held(&format!("password scan timed out ({} windows, {} nodes checked)", windows.len(), MAX_NODES - remaining)));
             }
-            let element = unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) }
-                .map_err(|_| held("a captured window cannot be checked for password fields"))?;
-            if unsafe { element.CachedProcessId() }.ok() != Some(pid as i32) {
-                return Err(held("password scan window ownership changed"));
-            }
-            let mut password_rects = Vec::new();
-            Self::walk(&element, 0, &mut remaining, deadline, &mut password_rects)?;
+            // A hosted UIA root can represent more than one enumerated HWND.
+            // Reuse only an identical root with the same verified process
+            // lifetime in this scan. Every HWND still keeps, and revalidates,
+            // its own geometry and ownership. The next scan builds anew.
+            let mut password_rects = if let Some(scanned) = windows.iter()
+                .find(|window: &&WindowMask| window.root == root && window.owner == owner)
+            {
+                scanned.password_rects.clone()
+            } else {
+                let element = unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) }
+                    .map_err(|_| held("a captured window cannot be checked for password fields"))?;
+                if unsafe { element.CachedProcessId() }.ok() != Some(pid as i32) {
+                    return Err(held("password scan window ownership changed"));
+                }
+                let mut rects = Vec::new();
+                Self::walk(&element, 0, &mut remaining, deadline, &mut rects)
+                    .map_err(|reason| format!("{reason} ({} windows, {} nodes checked)", windows.len(), MAX_NODES - remaining))?;
+                rects
+            };
             // Recheck process identity and frame owner after both provider calls.
             let (after_pid, after_root) = probe::owner_of(probe::hwnd(raw.hwnd));
             if (after_pid, after_root) != (pid, root) || probe::start_time(pid) != Some(owner.start_time) {
@@ -270,6 +287,7 @@ impl PasswordMask {
             password_rects.dedup();
             windows.push(WindowMask {
                 hwnd: raw.hwnd,
+                root,
                 owner,
                 rect: raw.rect(),
                 password_rects,
@@ -293,7 +311,7 @@ impl PasswordMask {
             None
         };
         if Instant::now() >= deadline {
-            return Err(held("password scan timed out"));
+            return Err(held(&format!("password scan timed out ({} windows, {} nodes checked)", windows.len(), MAX_NODES - remaining)));
         }
         Ok(Snapshot { windows, focused })
     }

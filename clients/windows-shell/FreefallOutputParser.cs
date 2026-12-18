@@ -9,6 +9,15 @@ public enum FreefallEventSeverity
     Error
 }
 
+public enum CommandObservation
+{
+    Acknowledgement,
+    Simulation,
+    Readback,
+    Selection,
+    NonInput
+}
+
 /// <summary>
 /// Typed, presentation-safe events derived from the existing freefall-windows
 /// line output. These records intentionally contain summaries rather than
@@ -21,7 +30,18 @@ public abstract record FreefallUiEvent
     public sealed record PrivacyDisclosure(string Summary, bool VoiceLocal = false, string? Provider = null, string? Decider = null) : FreefallUiEvent;
     public sealed record ConnectionInfo(string Summary) : FreefallUiEvent;
     public sealed record TaskProgress(string Summary) : FreefallUiEvent;
-    public sealed record CommandAcknowledgement(bool Succeeded) : FreefallUiEvent;
+    public sealed record CommandAcknowledgement(bool Succeeded, CommandObservation Observation = CommandObservation.Acknowledgement) : FreefallUiEvent
+    {
+        public string Summary => !Succeeded ? "Native command unsuccessful" : Observation switch
+        {
+            CommandObservation.Simulation => "Dry-run command simulated",
+            CommandObservation.Readback => "Native operation readback verified",
+            CommandObservation.Selection => "Native selection verified",
+            CommandObservation.NonInput => "Non-input command acknowledged",
+            _ => "Native command acknowledged"
+        };
+    }
+    public sealed record CaptureState(bool Captured, uint DurationMs) : FreefallUiEvent;
     public sealed record OnsetCapture(bool Captured, uint DurationMs) : FreefallUiEvent;
     public sealed record TaskUpdate(string Id, string State, string Title, string? Origin = null) : FreefallUiEvent;
     public sealed record CompanionLabel(string Label, string? Detail) : FreefallUiEvent;
@@ -179,7 +199,8 @@ public static partial class FreefallOutputParser
             FreefallUiEvent.PrivacyDisclosure e => e.Summary,
             FreefallUiEvent.ConnectionInfo e => e.Summary,
             FreefallUiEvent.TaskProgress e => e.Summary,
-            FreefallUiEvent.CommandAcknowledgement e => e.Succeeded ? "Native command acknowledged." : "Native command unsuccessful.",
+            FreefallUiEvent.CommandAcknowledgement e => e.Summary + ".",
+            FreefallUiEvent.CaptureState e => $"Capture {(e.Captured ? "available" : "held")} ({e.DurationMs} ms).",
             FreefallUiEvent.OnsetCapture e => $"Speech-onset frame {(e.Captured ? "available" : "held")} ({e.DurationMs} ms).",
             FreefallUiEvent.TaskUpdate e => $"Task {e.State}: {SafeSummary(e.Title)}",
             FreefallUiEvent.CompanionLabel e => "Companion: " + SafeSummary(e.Label),

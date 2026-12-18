@@ -8,11 +8,14 @@ import asyncio
 import base64
 import json
 import os
+import threading
 import wave
+from collections import deque
 from pathlib import Path
 from typing import AsyncIterator
 
 CHUNK_MS = 30
+MIC_BACKLOG_MS = 1500
 
 
 def read_wav(path: str | Path) -> tuple[bytes, int]:
@@ -61,6 +64,14 @@ def resample(pcm: bytes, src: int, dst: int) -> bytes:
         step = src // dst
         return s[: n * step : step].tobytes()
     out = array.array("h", [0]) * n
+    if 3 * src == 2 * dst:
+        # Every input pair produces three points; the last interpolation
+        # holds the final sample when its following sample isn't available.
+        even, odd = s[::2], s[1::2]
+        out[::3] = even
+        out[1::3] = array.array("h", (int((a + 2 * b) / 3) for a, b in zip(even, odd)))
+        out[2::3] = array.array("h", (int((2 * a + b) / 3) for a, b in zip(odd, even[1:] + s[-1:])))
+        return out.tobytes()
     if 2 * src == 3 * dst:
         # 24 kHz to 16 kHz: each triple yields its first sample and the midpoint
         # of the other two. A trailing pair contributes only its first sample.
@@ -150,11 +161,35 @@ async def mic_chunks(rate: int = 16000, chunk_ms: int = CHUNK_MS,
         import sounddevice as sd
     except ImportError as exc:  # pragma: no cover - optional
         raise RuntimeError("live mic needs the voice extra: pip install 'freefall[voice]'") from exc
+    if rate <= 0 or chunk_ms <= 0:
+        raise ValueError("Microphone rate and chunk duration must be positive.")
     loop = asyncio.get_running_loop()
-    q: asyncio.Queue[bytes] = asyncio.Queue()
+    # Bound data on the producer thread, including while the asyncio loop is
+    # busy. A single coalesced wakeup avoids a backlog of scheduled callbacks.
+    ready = asyncio.Event()
+    lock = threading.Lock()
+    pending = deque()
+    max_chunks = max(1, MIC_BACKLOG_MS // chunk_ms)
+    fault = None
+    notified = False
+    closed = False
 
     def cb(indata, frames, t, status):  # pragma: no cover - needs hardware
-        loop.call_soon_threadsafe(q.put_nowait, bytes(indata))
+        nonlocal fault, notified
+        with lock:
+            if closed or fault is not None:
+                return
+            if status or len(indata) != frames * 2:
+                fault = "Microphone audio was interrupted or incomplete."
+            elif len(pending) >= max_chunks:
+                fault = "Microphone processing fell behind real-time audio."
+            else:
+                pending.append(bytes(indata))
+            if fault is not None:
+                pending.clear()
+            if not notified:
+                notified = True
+                loop.call_soon_threadsafe(ready.set)
 
     device = resolve_input_device(device_id, sd)
     stream_rate = rate
@@ -164,7 +199,21 @@ async def mic_chunks(rate: int = 16000, chunk_ms: int = CHUNK_MS,
         stream_rate = int(sd.query_devices(device, "input")["default_samplerate"])
         sd.check_input_settings(device=device, samplerate=stream_rate, channels=1, dtype="int16")
     blocksize = stream_rate * chunk_ms // 1000
-    with sd.RawInputStream(device=device, samplerate=stream_rate, channels=1, dtype="int16",
-                           blocksize=blocksize, callback=cb):
-        while True:
-            yield resample(await q.get(), stream_rate, rate), rate
+    label = "default microphone" if device_id in (None, "default") else "selected microphone"
+    try:
+        with sd.RawInputStream(device=device, samplerate=stream_rate, channels=1, dtype="int16",
+                               blocksize=blocksize, callback=cb):
+            while True:
+                await ready.wait()
+                with lock:
+                    if fault is not None:
+                        raise RuntimeError(f"{fault} Restart listening on the {label}.")
+                    pcm = pending.popleft()
+                    if not pending:
+                        ready.clear()
+                        notified = False
+                yield resample(pcm, stream_rate, rate), rate
+    finally:
+        with lock:
+            closed = True
+            pending.clear()

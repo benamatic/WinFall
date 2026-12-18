@@ -161,7 +161,29 @@ session.created { session_id, brain, provider?, decider?, stt?, voice_local? }
 Provider, decider, and STT values are used to build the privacy disclosure;
 they are not credentials.
 
-### 4.2 Mode contract
+### 4.2 Exact image references on the client-brain wire
+
+Windows negotiates the optional `frame.reuse` capability in `session.create`.
+A brain that supports it acknowledges `frame_reuse: true` in `session.created`.
+Without that acknowledgement, Windows continues sending JPEG media (kind 1).
+
+With acknowledgement, every observation still performs native capture, secure
+field scanning, owner and scope checks, and fresh mapping and AX processing.
+Only an exactly equal approved JPEG with unchanged region and keep geometry
+may use kind 4. Its normal 13-byte media header carries the new observation
+sequence and timestamp, and its four-byte big-endian payload names the
+preceding observation sequence. The usual `media.frame.meta` follows with
+new capture time, dimensions and mapping data. The brain does not publish
+the reference as a new observation until matching metadata arrives. It also
+requires valid, advancing capture and header times and a current predecessor.
+
+A frame hold invalidates references. Recovery sends complete JPEG data and
+waits for capture to resume. A rejected wire event causes the client to send
+a full JPEG on its next capture. Desktop-wide Drive still requires valid
+aggregate-display metadata for every observation, including references. The
+wire format is defined in `protocol/freefall-protocol.v1.json`.
+
+### 4.3 Mode contract
 
 | Mode | Phase 0 UI | Required behavior |
 | --- | --- | --- |
@@ -172,6 +194,24 @@ they are not credentials.
 
 The shell must not infer that `background` is safe for full-screen capture, and
 must not turn `guide` or `dry-run` into acting modes based on a brain response.
+
+Windows private Background reports `observed.via: "ax-undo"` for an exact
+verified text replacement restoration and `"ax-undo-toggle"` for an exact
+verified two-state native auto-checkbox restoration. The latter requires a
+live UI Automation identity and native checkbox state before and after each
+toggle. The bounded eight-step chain covers consecutive changes to an
+identical control. Unsupported or stale undo is refused without posting a
+global shortcut, and a successful toggle restoration does not attest that a
+text replacement was restored.
+
+For UI Automation element text insertion the client posts one `SetValue`
+mutation and requires exact resulting value readback. If the provider still
+reports the original value, a bounded read-only settle allows up to seven
+reads over a 250 ms retry window (individual UIA calls remain subject to the
+provider timeout). The client validates the control runtime identity, target
+process, enabled and nonsecure state, and Background foreground throughout.
+An unexpected third value, timeout, Stop, or identity change produces a
+refusal without repeating the mutation.
 
 ## 5. Task, command, and safety events
 

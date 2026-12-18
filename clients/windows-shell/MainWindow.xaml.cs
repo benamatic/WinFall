@@ -334,6 +334,8 @@ public partial class MainWindow : Window
     {
         if (!SpeakRepliesCheckBox.IsChecked.GetValueOrDefault() || _audioStreaming || _holdAcceptInput
             || _voiceInputRoute != VoiceInputRoute.None || _pendingVoiceAudio.HasPending) return;
+        // Stop an earlier reply before assigning the new playback generation.
+        InterruptReplySpeech();
         _suppressReplyAudio = true;
         var generation = ++_replyPlaybackGeneration;
         await UpdateVoiceStreamingAsync();
@@ -474,13 +476,15 @@ public partial class MainWindow : Window
         _replyPlaybackGeneration++;
         if (_replySpeech.IsSpeaking)
             _replySpeech.Stop();
-        else
-            _suppressReplyAudio = false;
+        else if (_suppressReplyAudio)
+            _ = ReleaseReplySuppressionAsync(_replyPlaybackGeneration);
     }
 
-    private async void OnReplySpeechCompleted(object? sender, EventArgs e)
+    private void OnReplySpeechCompleted(object? sender, EventArgs e) =>
+        _ = ReleaseReplySuppressionAsync(_replyPlaybackGeneration);
+
+    private async Task ReleaseReplySuppressionAsync(long generation)
     {
-        var generation = _replyPlaybackGeneration;
         await Task.Delay(300);
         if (generation != _replyPlaybackGeneration || _replySpeech.IsSpeaking) return;
         _suppressReplyAudio = false;
@@ -680,7 +684,7 @@ public partial class MainWindow : Window
             ClearVoiceDraft();
             if (_suppressReplyAudio || _discardPlaybackUtterance)
             {
-                _discardPlaybackUtterance = false;
+                // Keep playback-contaminated speech quarantined until the next onset.
                 return;
             }
             if (_pendingVoiceText is not null && _pendingVoiceText == TaskTextBox.Text)
@@ -808,7 +812,11 @@ public partial class MainWindow : Window
                 : "Voice listener stopped; press Listen to retry.";
             AppendDiagnostic("Local voice listener: " + error);
             SetOverlayState(OverlayState.Error);
-            if (_audioStreaming)
+            _voiceRunTimer.Stop();
+            _pendingVoiceText = null;
+            ClearVoiceDraft();
+            ClearPendingVoiceAudio();
+            if (_audioStreaming || _audioTranscribing || _audioInputPending)
                 _ = StopProcessAsync();
             else if (_holdMode)
                 _ = CancelHoldAsync();
@@ -1054,6 +1062,7 @@ public partial class MainWindow : Window
 
     private async Task CloseSessionAsync()
     {
+        CaptureStatusTextBlock.Text = "Capture: awaiting observation";
         CancelRecovery();
         if (_closingSession) return;
         _closingSession = true;
@@ -1185,6 +1194,7 @@ public partial class MainWindow : Window
 
     private async Task StartSessionAsync(ProcessLaunchRequest request)
     {
+        CaptureStatusTextBlock.Text = "Capture: awaiting observation";
         _sessionRequest = request;
         _sessionReady = false;
         _localAudioApproved = false;
@@ -1839,6 +1849,7 @@ public partial class MainWindow : Window
         switch (processEvent)
         {
             case FreefallUiEvent.ConnectionEstablished connected:
+                CaptureStatusTextBlock.Text = "Capture: awaiting observation";
                 ConnectionDetailTextBlock.Text = $"Connection: session {connected.SessionId} · {connected.Brain}";
                 ConnectionStatusText.Text = _processController.IsRunning ? "Running · connected" : "Connected";
                 break;
@@ -1859,10 +1870,13 @@ public partial class MainWindow : Window
                 ConnectionDetailTextBlock.Text = "Connection: " + info.Summary;
                 break;
             case FreefallUiEvent.CommandAcknowledgement acknowledgement:
-                TaskStatusTextBlock.Text = acknowledgement.Succeeded
-                    ? "Task: native command acknowledged" : "Task: native command unsuccessful";
+                TaskStatusTextBlock.Text = "Task: " + acknowledgement.Summary;
                 if (!acknowledgement.Succeeded)
                     SafetyStatusTextBlock.Text = "Safety: the client reported an unsuccessful command.";
+                break;
+            case FreefallUiEvent.CaptureState capture:
+                CaptureStatusTextBlock.Text = capture.Captured
+                    ? "Capture: available" : "Capture: held; waiting for an approved frame";
                 break;
             case FreefallUiEvent.OnsetCapture:
                 break;
@@ -2414,10 +2428,17 @@ public partial class MainWindow : Window
     private async Task BeginHoldAsync()
     {
         if (!_holdMode || !_holdReady || !_shortcutManager.IsHolding || !_alwaysOnVoice.IsRunning
-            || _voiceStopping || _exiting || _closingSession || _stopTask is not null || _refreshingShortcut
-            || _suppressReplyAudio)
+            || _voiceStopping || _exiting || _closingSession || _stopTask is not null || _refreshingShortcut)
         {
             _shortcutManager.CancelHold();
+            return;
+        }
+        if (_suppressReplyAudio)
+        {
+            // The explicit chord interrupts speech, but do not record playback.
+            InterruptReplySpeech();
+            _shortcutManager.CancelHold();
+            TalkStatusTextBlock.Text = "Reply interrupted. Release and hold again to talk.";
             return;
         }
         if (_holdStreaming != CanStreamAudio)
@@ -2641,18 +2662,29 @@ public partial class MainWindow : Window
             var rawMessage = GetOptionalString(value, "message") ?? "";
             if (rawCode == "command_result")
             {
-                if (rawMessage.EndsWith(" ok=true", StringComparison.Ordinal))
-                    return new FreefallUiEvent.CommandAcknowledgement(true);
-                if (rawMessage.EndsWith(" ok=false", StringComparison.Ordinal))
-                    return new FreefallUiEvent.CommandAcknowledgement(false);
+                var parts = rawMessage.Split(' ');
+                if ((parts.Length is 2 or 3) && (parts[^1] is "ok=true" or "ok=false"))
+                {
+                    var observation = parts.Length == 3 ? parts[1] switch
+                    {
+                        "outcome=simulation" => CommandObservation.Simulation,
+                        "outcome=readback" => CommandObservation.Readback,
+                        "outcome=selection" => CommandObservation.Selection,
+                        "outcome=non-input" => CommandObservation.NonInput,
+                        _ => CommandObservation.Acknowledgement
+                    } : CommandObservation.Acknowledgement;
+                    return new FreefallUiEvent.CommandAcknowledgement(parts[^1] == "ok=true", observation);
+                }
             }
-            if (rawCode == "audio_onset_frame")
+            if (rawCode is "audio_onset_frame" or "capture")
             {
                 var parts = rawMessage.Split(' ');
                 if (parts.Length == 2 && (parts[0] is "frame=true" or "frame=false")
                     && parts[1].StartsWith("duration_ms=", StringComparison.Ordinal)
                     && uint.TryParse(parts[1][12..], out var duration))
-                    return new FreefallUiEvent.OnsetCapture(parts[0] == "frame=true", duration);
+                    return rawCode == "audio_onset_frame"
+                        ? new FreefallUiEvent.OnsetCapture(parts[0] == "frame=true", duration)
+                        : new FreefallUiEvent.CaptureState(parts[0] == "frame=true", duration);
             }
             var code = SafeText(rawCode);
             var message = SafeText(GetOptionalString(value, "message"));

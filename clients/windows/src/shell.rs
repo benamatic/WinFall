@@ -468,6 +468,7 @@ mod tests {
             provider_local: None,
             decider: Some("local".into()),
             stt: None,
+            frame_reuse: None,
             voice_local: None,
             owner_proof: None,
         });
