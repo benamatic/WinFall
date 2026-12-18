@@ -255,3 +255,12 @@ Full upstream Python collection (before the final narrow intent fix): 4,967 pass
 - [x] Verified original test coverage retained, with one additional registry fallback case and the Start Menu staging test expanded to cover the native client, WPF shell and cmd launchers.
 
 This is a later local source validation. The previously built 0.3.19 MSI remains preserved and has not been rebuilt from these changes. Physical device/app acceptance remains open. No source was pushed or release published.
+
+### WinFall 0.3.20 development installer
+
+- [x] Build from frozen local source de83b375353b6f2fae34bddf6c4f1482e06001b57c528928379ab931aaae38b0, including the full Python suite remediation and user-selected cyberpunk robot installer artwork.
+- [x] Verify 4,746 staged file hashes, 115 exact packaged Python sources and 4,613 unchanged dependency/runtime hashes; shared Windows lock and report checks each passed 48 exact pins. Independent focused 94/94 regression and new installer bitmap test passed; all 56 coordinator packaging tests passed.
+- [x] Verify custom 493×312 RGB WiX welcome/exit dialog bitmap by read-only extraction, byte-identical to source SHA-256 5CAE5EA6AEB2DF5281C100EF1F4CABAFE647D29EA75E17192ED15CB968B9F6CE. White text area and standard banner preserved.
+- [x] Release and independent QA MSI Preflight passed (version, package identity, upgrade rows, required payload, PATH and Start menu). WinFall 0.3.20 x64 unsigned development MSI is 55,042,206 bytes, SHA-256 FF538C16160CE9648103EDF9A9AA437AEB11439CC0DC0B8D8ED7D0CDA2DADAE8.
+
+Prior 0.3.19 and 0.3.18 artifacts remain preserved. No install, signing, GitHub upload or push was performed. Physical Drive, broad real-app and physical microphone acceptance remain open.
