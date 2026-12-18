@@ -18,13 +18,14 @@ use crate::disclosure;
 use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
-use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
+use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode, SessionCreated};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     pub brain: String,
+    pub expected_provider: Option<String>,
     pub text: Option<String>,
     pub mode: Mode,
     pub private: Option<String>,
@@ -33,23 +34,61 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    pub background_screen_consent: bool,
+    pub desktop_drive_consent: bool,
+    pub action_rate_per_minute: Option<u16>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse_args_with_private_drive_consent(args, false)
+}
+
+/// Windows' persistent shell may explicitly opt into private Drive after
+/// presenting the separate mode disclosure. Other headless clients stay blocked.
+pub fn parse_args_with_private_drive_consent(args: &[String], consent: bool) -> Result<Args, String> {
+    parse_args_with_mode_consents(args, consent, false)
+}
+
+/// Separate Windows persistent-shell consent for screen-wide Background.
+pub fn parse_args_with_mode_consents(args: &[String], drive_consent: bool, background_screen_consent: bool) -> Result<Args, String> {
+    parse_args_with_desktop_consent(args, drive_consent, background_screen_consent, false)
+}
+
+/// A distinct consent for Windows persistent Drive across the virtual desktop.
+pub fn parse_args_with_desktop_consent(args: &[String], drive_consent: bool, background_screen_consent: bool, desktop_drive_consent: bool) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
+        expected_provider: None,
         text: None,
         mode: Mode::DryRun,
         private: None,
         fake: false,
         seconds: 30,
         yes: false,
+        background_screen_consent,
+        desktop_drive_consent,
+        action_rate_per_minute: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--brain" => a.brain = value()?,
+            "--expected-provider" => {
+                let provider = value()?;
+                if provider.trim().is_empty() {
+                    return Err("--expected-provider needs a provider spec".into());
+                }
+                a.expected_provider = Some(provider);
+            }
+            "--action-rate-per-minute" => {
+                if a.action_rate_per_minute.is_some() { return Err("duplicate --action-rate-per-minute".into()); }
+                a.action_rate_per_minute = Some(match value()?.as_str() {
+                    "60" => 60,
+                    "120" => 120,
+                    _ => return Err("--action-rate-per-minute must be 60 or 120".into()),
+                });
+            }
             "--text" => a.text = Some(value()?),
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
@@ -60,20 +99,18 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    if desktop_drive_consent && (a.mode != Mode::Drive || a.private.is_some() || drive_consent || background_screen_consent || !a.yes) {
+        return Err("desktop Drive requires its own explicit consent, --yes, Drive mode and no private app".into());
+    }
+    if a.mode == Mode::Drive && !(a.yes && ((drive_consent && a.private.is_some()) || desktop_drive_consent)) {
+        return Err("drive mode requires explicit private-app or desktop Drive consent".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
-    if a.mode == Mode::Background && a.private.is_none() {
+    if a.background_screen_consent && (a.mode != Mode::Background || a.private.is_some() || !a.yes) {
+        return Err("screen-wide Background requires explicit consent, --yes and full-screen capture".into());
+    }
+    if a.mode == Mode::Background && a.private.is_none() && !a.background_screen_consent {
         return Err("background mode acts on one app: add --private APP, for example --private notepad".into());
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
@@ -82,7 +119,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--expected-provider SPEC] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -202,19 +239,111 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
-    mut hooks: RunHooks,
+    hooks: RunHooks,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
+    let (mut c, created, mut gate, verified) = open_client(client_name, a, backends, hooks)?;
+    output(format!("session {} with {}", created.session, created.brain));
+    if verified {
+        output("brain verified: it is the brain this launch started".into());
+    } else {
+        output(format!("{NOT_VERIFIED} at {}", a.brain));
+    }
+    output(disclosure::line(&created, &disclosure::env_base_url));
+    // A connection check sends no frame or task.
+    let Some(text) = &a.text else {
+        output(NO_SCREEN_SENT.into());
+        return Ok(());
+    };
+    accept_recipients(a, &created, &mut gate, &mut output)?;
+    let sent = c.capture_once()?;
+    for line in log_lines("capture", c.log.drain(..)) {
+        output(line);
+    }
+    if !sent {
+        output("first capture sent no frame".into());
+    }
+    c.send_text(text)?;
+    let start = Instant::now();
+    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let released = c.release_input();
+    for r in &c.results {
+        output(format!("{} ok={} {}", r.cmd_id, r.ok, r.error.as_deref().unwrap_or_default()));
+    }
+    for s in &c.said {
+        output(format!("say: {s}"));
+    }
+    if c.stopped() {
+        output("stopped: Esc pressed twice".into());
+    }
+    if !released.is_empty() {
+        output(format!("released: {}", released.join(", ")));
+    }
+    for hint in c.refusal_hints() {
+        output(hint);
+    }
+    for line in log_lines("log", c.log.drain(..)) {
+        output(line);
+    }
+    outcome
+}
+
+/// The ChatGPT subscription provider is an explicit choice, not an API-key
+/// OpenAI provider. An empty model after the colon selects Codex's default.
+pub fn is_chatgpt_plan(spec: &str) -> bool {
+    spec.starts_with("chatgpt:")
+}
+
+/// The ChatGPT planner is hosted, but the WinFall-owned brain and speech
+/// must stay on-device. Missing assertions and unexpected hosted helpers
+/// are rejected before consent, frames, or microphone audio.
+pub fn chatgpt_plan_verified(a: &Args, created: &SessionCreated, owner_verified: bool) -> bool {
+    owner_verified
+        && a.expected_provider.as_deref().is_some_and(is_chatgpt_plan)
+        && created.provider == a.expected_provider
+        && created.provider_local == Some(false)
+        && created.decider.as_deref() == Some("local")
+        && created.stt.as_deref() == Some("parakeet:v3")
+        && created.voice_local == Some(true)
+        && disclosure::brain_recipient(&a.brain).is_none()
+}
+
+/// Open and verify the same client for one-shot and persistent requests.
+/// No media or task is sent until the caller also runs `accept_recipients`.
+pub fn open_client(client_name: &str, a: &Args, backends: Backends, hooks: RunHooks)
+    -> Result<(Client<WsTransport>, SessionCreated, Option<consent::Gate>, bool), String>
+{
     let mut cfg = ClientConfig::new(client_name);
     // A brain this launch started proves its token before anything is sent
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    if a.action_rate_per_minute.is_some() {
+        if cfg.platform.as_deref() != Some("windows") || !verified {
+            return Err("action rate requires an owner-proved Windows session".into());
+        }
+        cfg.action_rate_per_minute = a.action_rate_per_minute;
+    }
+    if a.background_screen_consent {
+        if cfg.platform.as_deref() != Some("windows") || !verified || !a.yes || a.mode != Mode::Background || a.private.is_some() {
+            return Err("screen-wide Background requires explicit consent and an owner-proved Windows brain".into());
+        }
+        cfg.background_screen_consent = true;
+    }
+    if a.mode == Mode::Drive {
+        if !verified || !a.yes || (a.private.is_none() && !a.desktop_drive_consent)
+            || (a.desktop_drive_consent && (cfg.platform.as_deref() != Some("windows") || a.private.is_some()))
+        {
+            return Err("Drive requires explicit scope consent and an owner-proved brain".into());
+        }
+        cfg.drive_consent = true;
+        cfg.desktop_drive_consent = a.desktop_drive_consent;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -237,70 +366,35 @@ pub fn run_with_output(
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
-    output(format!("session {} with {}", created.session, created.brain));
-    if verified {
-        output("brain verified: it is the brain this launch started".into());
-    } else {
-        output(format!("{NOT_VERIFIED} at {}", a.brain));
+    if let Some(expected) = &a.expected_provider
+        && created.provider.as_ref() != Some(expected)
+    {
+        return Err(format!("brain provider mismatch: expected {expected}, connected brain uses {}; restart the brain with the selected provider", created.provider.as_deref().unwrap_or("an unknown provider")));
     }
-    output(disclosure::line(&created, &disclosure::env_base_url));
-    // No request, no frame: a bare launch (the Linux menu entry, the Windows
-    // Start menu check) only checks the connection and sends no frame. The
-    // binaries give such a run the fake backends, so no screen backend (on
-    // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
-        output(NO_SCREEN_SENT.into());
-        return Ok(());
-    };
-    // Real runs: the user accepts the recipients before the first frame.
-    if let Some(gate) = &mut hooks.consent {
+    if a.expected_provider.as_deref().is_some_and(|spec| spec.starts_with("ollama:"))
+        && (created.provider_local != Some(true)
+            || created.decider.as_deref() != Some("local")
+            || created.voice_local != Some(true)
+            || disclosure::brain_recipient(&a.brain).is_some())
+    {
+        return Err("brain is not confirmed local for the Ollama planner, local safety checker and speech-to-text; restart the bundled brain".into());
+    }
+    if a.expected_provider.as_deref().is_some_and(is_chatgpt_plan)
+        && !chatgpt_plan_verified(a, &created, verified)
+    {
+        return Err("ChatGPT subscription requires the WinFall-owned local brain, local safety checker and Parakeet speech; restart the selected provider".into());
+    }
+    Ok((c, created, hooks.consent, verified))
+}
+
+pub fn accept_recipients(a: &Args, created: &SessionCreated, gate: &mut Option<consent::Gate>, mut output: impl FnMut(String)) -> Result<(), String> {
+    if let Some(gate) = gate {
         // A brain on another machine receives the screen itself.
-        let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
+        let mut recipients = disclosure::recipients(created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
     }
-    let sent = c.capture_once()?;
-    for line in log_lines("capture", c.log.drain(..)) {
-        output(line);
-    }
-    if !sent {
-        // A refused first capture (Private-mode plan or guard) used to leave
-        // no trace: the run exited 0 with nothing on screen (#793).
-        output("first capture sent no frame".into());
-    }
-    c.send_text(text)?;
-    let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
-    // Exit: let go of anything the agent still holds (the Drop does it too,
-    // for error paths; this one reports what was released).
-    let released = c.release_input();
-    for r in &c.results {
-        output(format!(
-            "{} ok={} {}",
-            r.cmd_id,
-            r.ok,
-            r.error.as_deref().unwrap_or_default()
-        ));
-    }
-    for s in &c.said {
-        output(format!("say: {s}"));
-    }
-    if c.stopped() {
-        output("stopped: Esc pressed twice".into());
-    }
-    if !released.is_empty() {
-        output(format!("released: {}", released.join(", ")));
-    }
-    // Windows Background input refusals, one hint per command (public #900).
-    for hint in c.refusal_hints() {
-        output(hint);
-    }
-    // The rest of the session log: capture refusals, brain errors,
-    // confirmations and release failures (public #907, #806).
-    for line in log_lines("log", c.log.drain(..)) {
-        output(line);
-    }
-    outcome
+    Ok(())
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -375,6 +469,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_drive_requires_explicit_shell_consent() {
+        let args = |parts: &[&str]| parts.iter().map(|part| (*part).into()).collect::<Vec<String>>();
+        let private = args(&["--mode", "drive", "--private", "fixture", "--yes"]);
+        assert!(parse_args(&private).is_err());
+        assert_eq!(parse_args_with_private_drive_consent(&private, true).unwrap().mode, Mode::Drive);
+        assert!(parse_args_with_private_drive_consent(&args(&["--mode", "drive", "--yes"]), true).is_err());
+        assert!(parse_args_with_private_drive_consent(&args(&["--mode", "drive", "--private", "fixture"]), true).is_err());
+    }
+
+    #[test]
+    fn desktop_drive_has_distinct_explicit_scope_consent() {
+        let args = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let desktop = args(&["--mode", "drive", "--yes"]);
+        assert!(parse_args(&desktop).is_err());
+        assert!(parse_args_with_desktop_consent(&desktop, true, false, true).is_err());
+        assert!(parse_args_with_desktop_consent(&desktop, false, true, true).is_err());
+        let approved = parse_args_with_desktop_consent(&desktop, false, false, true).unwrap();
+        assert!(approved.desktop_drive_consent && approved.private.is_none());
+        assert!(parse_args_with_desktop_consent(&args(&["--mode", "drive"]), false, false, true).is_err());
+        assert!(parse_args_with_desktop_consent(&args(&["--mode", "drive", "--private", "fixture", "--yes"]), false, false, true).is_err());
+        assert!(parse_args_with_desktop_consent(&args(&["--mode", "background", "--yes"]), false, false, true).is_err());
+    }
+
+    #[test]
+    fn screen_background_requires_its_own_explicit_shell_consent() {
+        let args = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let screen = args(&["--mode", "background", "--yes"]);
+        assert!(parse_args(&screen).is_err());
+        assert!(parse_args_with_mode_consents(&screen, true, false).is_err());
+        let selected = parse_args_with_mode_consents(&screen, false, true).unwrap();
+        assert!(selected.background_screen_consent && selected.private.is_none());
+        assert!(parse_args_with_mode_consents(&args(&["--mode", "background"]), false, true).is_err());
+        assert!(parse_args_with_mode_consents(&args(&["--mode", "background", "--private", "fixture", "--yes"]), false, true).is_err());
+        assert!(parse_args_with_mode_consents(&args(&["--mode", "drive", "--yes"]), false, true).is_err());
+    }
+
+    #[test]
     fn log_lines_prefix_each_line_and_count_repeats() {
         // public #907: a hidden Private-mode target logs one refusal per
         // capture; the exit print says it once with a count.
@@ -393,6 +524,61 @@ mod tests {
             ]
         );
         assert!(log_lines("capture", Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn action_rate_accepts_only_60_and_120() {
+        let rate_args = |rate: &str| vec!["--action-rate-per-minute".into(), rate.into()];
+        assert_eq!(parse_args(&[]).unwrap().action_rate_per_minute, None);
+        assert_eq!(parse_args(&rate_args("60")).unwrap().action_rate_per_minute, Some(60));
+        assert_eq!(parse_args(&rate_args("120")).unwrap().action_rate_per_minute, Some(120));
+        for invalid in ["", "1", "59", "61", "119", "121", "300", "-60", "60.0"] {
+            assert!(parse_args(&rate_args(invalid)).is_err(), "accepted {invalid}");
+        }
+        assert!(parse_args(&["--action-rate-per-minute".into()]).is_err());
+        assert!(parse_args(&[rate_args("60"), rate_args("120")].concat()).is_err());
+    }
+
+    #[test]
+    fn action_rate_is_bound_to_the_owner_proved_windows_session() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::{Value, json};
+
+        for (platform, rate, token) in [("windows", 120, None), ("macos", 120, Some("owner")), ("windows", 300, Some("owner"))] {
+            let (transport, mut brain) = mem_pair();
+            let (backends, handles) = fakes::backends(None);
+            let mut cfg = ClientConfig::new("test");
+            cfg.platform = Some(platform.into());
+            cfg.action_rate_per_minute = Some(rate);
+            cfg.owner_token = token.map(str::to_string);
+            let mut client = Client::new(cfg, transport, backends);
+            assert!(client.start(Duration::ZERO).unwrap_err().contains("action rate requires"));
+            assert_eq!(*handles.grabs.borrow(), 0);
+            assert!(brain.recv(Duration::ZERO).unwrap().is_none());
+        }
+        for rate in [60, 120] {
+            let token = "k".repeat(64);
+            let (transport, mut brain) = mem_pair();
+            let brain_token = token.clone();
+            let brain_side = std::thread::spawn(move || {
+                let Incoming::Text(create) = brain.recv(Duration::from_secs(5)).unwrap().unwrap() else { panic!("no session.create") };
+                let create: Value = serde_json::from_str(&create).unwrap();
+                let data = &create["data"];
+                let nonce = data["owner_nonce"].as_str().unwrap();
+                assert_eq!(data["owner_proof"], owner::proof(&brain_token, owner::Role::App, nonce));
+                assert_eq!(data["action_rate_per_minute"], rate);
+                let response = json!({"session":"s_rate", "brain":"test", "owner_proof":owner::proof(&brain_token, owner::Role::Brain, nonce)});
+                brain.send_text(encode(ev::SESSION_CREATED, Some("s_rate"), 0.0, 1, &response)).unwrap();
+            });
+            let mut cfg = ClientConfig::new("freefall-windows/test");
+            cfg.platform = Some("windows".into());
+            cfg.action_rate_per_minute = Some(rate);
+            cfg.owner_token = Some(token);
+            let mut client = Client::new(cfg, transport, fakes::backends(None).0);
+            assert_eq!(client.start(Duration::from_secs(5)).unwrap().session, "s_rate");
+            brain_side.join().unwrap();
+        }
     }
 
     #[test]
@@ -614,6 +800,64 @@ mod tests {
             "{out:?}"
         );
         assert!(asked.borrow().is_empty(), "nothing to consent to");
+    }
+
+    #[test]
+    fn an_unexpected_provider_receives_no_screen_or_task() {
+        let (url, brain) = stub_brain(anthropic_brain());
+        let a = parse_args(&s(&[
+            "--brain", &url, "--expected-provider", "ollama:gemma4:12b", "--text", "hello", "--yes",
+        ]))
+        .unwrap();
+        let err = run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {})
+            .unwrap_err();
+        let got = brain.join().unwrap();
+        assert!(err.contains("brain provider mismatch"), "{err}");
+        assert_eq!(got.frames, 0);
+        assert_eq!(got.kinds, [crate::protocol::ev::SESSION_CREATE]);
+    }
+
+    #[test]
+    fn an_expected_ollama_brain_must_report_all_jobs_local() {
+        let base = serde_json::json!({
+            "session": "s_1", "brain": "freefall/0.2",
+            "provider": "ollama:gemma4:12b", "provider_local": true,
+            "decider": "local", "stt": "parakeet:v3", "voice_local": true
+        });
+        for (field, value) in [
+            ("provider_local", serde_json::Value::Null),
+            ("provider_local", serde_json::json!(false)),
+            ("decider", serde_json::json!("openai:gpt")),
+            ("voice_local", serde_json::json!(false)),
+        ] {
+            let mut created = base.clone();
+            created[field] = value;
+            let (url, brain) = stub_brain(created);
+            let a = parse_args(&s(&["--brain", &url, "--expected-provider", "ollama:gemma4:12b", "--text", "hello", "--yes"])).unwrap();
+            let err = run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {}).unwrap_err();
+            let got = brain.join().unwrap();
+            assert!(err.contains("brain is not confirmed local"), "{err}");
+            assert_eq!(got.frames, 0);
+            assert_eq!(got.kinds, [crate::protocol::ev::SESSION_CREATE]);
+        }
+        let (url, brain) = stub_brain(base);
+        let a = parse_args(&s(&["--brain", &url, "--expected-provider", "ollama:gemma4:12b", "--text", "hello", "--yes"])).unwrap();
+        run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {}).unwrap();
+        assert!(brain.join().unwrap().frames > 0);
+    }
+
+    #[test]
+    fn unowned_selected_chatgpt_is_refused_before_media_or_text() {
+        let (url, brain) = stub_brain(serde_json::json!({
+            "session": "s_1", "brain": "test", "provider": "chatgpt:",
+            "provider_local": false, "decider": "local", "stt": "parakeet:v3", "voice_local": true
+        }));
+        let a = parse_args(&s(&["--brain", &url, "--expected-provider", "chatgpt:", "--text", "hello", "--yes"])).unwrap();
+        let err = run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {}).unwrap_err();
+        let got = brain.join().unwrap();
+        assert!(err.contains("WinFall-owned local brain"));
+        assert_eq!(got.frames, 0);
+        assert_eq!(got.kinds, [crate::protocol::ev::SESSION_CREATE]);
     }
 
     #[test]

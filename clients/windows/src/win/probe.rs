@@ -3,13 +3,15 @@
 //! [`crate::winlist`]; this only reads the raw values.
 
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 
 use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+    GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
@@ -18,6 +20,76 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PWSTR};
 
 use crate::winlist::{self, RawWindow};
+
+const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+const ERROR_MORE_DATA: i32 = 234;
+const ERROR_NO_MORE_ITEMS: i32 = 259;
+const ERROR_SUCCESS: i32 = 0;
+const KEY_READ: u32 = 0x0002_0019;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetApplicationUserModelId(
+        process: HANDLE,
+        application_user_model_id_length: *mut u32,
+        application_user_model_id: *mut u16,
+    ) -> i32;
+}
+
+type RawHkey = *mut c_void;
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegCloseKey(key: RawHkey) -> i32;
+    fn RegEnumKeyExW(
+        key: RawHkey,
+        index: u32,
+        name: *mut u16,
+        name_length: *mut u32,
+        reserved: *mut u32,
+        class: *mut u16,
+        class_length: *mut u32,
+        last_write_time: *mut FILETIME,
+    ) -> i32;
+    fn RegOpenKeyExW(key: RawHkey, sub_key: *const u16, options: u32, desired_access: u32, result: *mut RawHkey)
+    -> i32;
+    fn RegQueryValueExW(
+        key: RawHkey,
+        value_name: *const u16,
+        reserved: *mut u32,
+        value_type: *mut u32,
+        data: *mut u8,
+        data_size: *mut u32,
+    ) -> i32;
+}
+
+const HKEY_CURRENT_USER_RAW: RawHkey = (-2_147_483_647isize) as RawHkey;
+const HKEY_LOCAL_MACHINE_RAW: RawHkey = (-2_147_483_646isize) as RawHkey;
+
+/// A Start Menu file observed without resolving or executing its contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartMenuEntry {
+    pub display_name: String,
+    pub path: String,
+}
+
+/// One read-only `App Paths` registry entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryApplication {
+    pub executable_name: String,
+    pub executable: String,
+}
+
+struct RegistryKey(RawHkey);
+
+impl Drop for RegistryKey {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from RegOpenKeyExW and is closed once.
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
 
 struct Process(HANDLE);
 
@@ -39,6 +111,31 @@ fn open(pid: u32) -> Option<Process> {
     unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) }
         .ok()
         .map(Process)
+}
+
+/// Screen-wide Background must never route input to an elevated process.
+/// An inaccessible token is unknown, and therefore ineligible too.
+pub(super) fn non_elevated(pid: u32) -> bool {
+    let Some(process) = open(pid) else { return false };
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+    let token = Process(token);
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut bytes = 0u32;
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut bytes,
+        )
+    }
+    .is_ok()
+        && bytes >= size_of::<TOKEN_ELEVATION>() as u32
+        && elevation.TokenIsElevated == 0
 }
 
 /// The creation time of a running process (FILETIME ticks), None when the
@@ -71,6 +168,215 @@ pub fn memo_start_time() -> impl Fn(u32) -> Option<u64> {
     move |pid| *seen.borrow_mut().entry(pid).or_insert_with(|| start_time(pid))
 }
 
+/// Enumerate local application instances through the raw window/process
+/// probes and the OS-neutral candidate resolver.  The same memoized process
+/// probe is used to discover candidates and create their TargetBindings, so a
+/// pid is not rebound to a second observation within one enumeration.
+pub fn enumerate_applications(query: Option<&str>) -> Vec<super::ApplicationListing> {
+    let start_time = memo_start_time();
+    let raws = raw_windows();
+    let mut candidates = winlist::application_candidates(&raws, &start_time, &image_path, &title);
+    for candidate in &mut candidates {
+        candidate.app_user_model_id = app_user_model_id(candidate.process_id);
+    }
+    super::list_application_candidates(&candidates, &start_time, query)
+}
+
+/// Read the process-level AppUserModelID when Windows exposes one.  Desktop
+/// processes normally return no application identity, which is not an error.
+pub fn app_user_model_id(pid: u32) -> Option<String> {
+    let process = open(pid)?;
+    let mut length = 0u32;
+    // SAFETY: the process handle is owned and has PROCESS_QUERY_LIMITED_INFORMATION.
+    let status = unsafe { GetApplicationUserModelId(process.0, &mut length, std::ptr::null_mut()) };
+    if status != ERROR_INSUFFICIENT_BUFFER || length == 0 || length > 1024 {
+        return None;
+    }
+    let mut buffer = vec![0u16; length as usize];
+    // SAFETY: buffer has the size requested by the first call and lives through the call.
+    let status = unsafe { GetApplicationUserModelId(process.0, &mut length, buffer.as_mut_ptr()) };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let value = String::from_utf16_lossy(&buffer[..length.saturating_sub(1) as usize])
+        .trim()
+        .to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+fn start_menu_roots() -> Vec<PathBuf> {
+    [
+        std::env::var_os("ProgramData").map(PathBuf::from),
+        std::env::var_os("APPDATA").map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|root| root.join(r"Microsoft\Windows\Start Menu\Programs"))
+    .collect()
+}
+
+fn collect_start_menu(root: &Path, entries: &mut Vec<StartMenuEntry>) {
+    let Ok(directory) = std::fs::read_dir(root) else {
+        return;
+    };
+    for item in directory.flatten() {
+        let path = item.path();
+        let Ok(file_type) = item.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_start_menu(&path, entries);
+            continue;
+        }
+        let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+            continue;
+        };
+        if !extension.eq_ignore_ascii_case("exe") && !extension.eq_ignore_ascii_case("lnk") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        entries.push(StartMenuEntry {
+            display_name: stem.trim().to_string(),
+            path: path.to_string_lossy().into_owned(),
+        });
+    }
+}
+
+/// Enumerate Start Menu `.exe` and `.lnk` files without resolving shortcuts.
+pub fn start_menu_entries() -> Vec<StartMenuEntry> {
+    let mut entries = Vec::new();
+    for root in start_menu_roots() {
+        collect_start_menu(&root, &mut entries);
+    }
+    entries.sort_by_key(|entry| (entry.display_name.to_ascii_lowercase(), entry.path.to_ascii_lowercase()));
+    entries.dedup_by(|current, previous| current.path.eq_ignore_ascii_case(&previous.path));
+    entries
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn registry_default_value(key: RawHkey) -> Option<String> {
+    let mut value_type = 0u32;
+    let mut bytes = (2048 * std::mem::size_of::<u16>()) as u32;
+    let mut buffer = vec![0u16; 2048];
+    // SAFETY: the key is open, the null value name requests the default value,
+    // and the buffer/size pointers are valid for the call.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut value_type,
+            buffer.as_mut_ptr() as *mut u8,
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS || (value_type != 1 && value_type != 2) {
+        return None;
+    }
+    let units = (bytes as usize / std::mem::size_of::<u16>()).min(buffer.len());
+    let value = String::from_utf16_lossy(&buffer[..units])
+        .trim_end_matches('\0')
+        .trim()
+        .to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+fn registry_app_paths_from(root: RawHkey, sub_key: &str, entries: &mut Vec<RegistryApplication>) {
+    let sub_key = wide(sub_key);
+    let mut raw_key = std::ptr::null_mut();
+    // SAFETY: root is a predefined registry handle and sub_key is terminated.
+    let status = unsafe { RegOpenKeyExW(root, sub_key.as_ptr(), 0, KEY_READ, &mut raw_key) };
+    if status != ERROR_SUCCESS || raw_key.is_null() {
+        return;
+    }
+    let key = RegistryKey(raw_key);
+    for index in 0..4096 {
+        let mut name = [0u16; 260];
+        let mut name_length = (name.len() - 1) as u32;
+        // SAFETY: name and length are valid output storage; optional class and
+        // timestamp outputs are intentionally omitted.
+        let status = unsafe {
+            RegEnumKeyExW(
+                key.0,
+                index,
+                name.as_mut_ptr(),
+                &mut name_length,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status == ERROR_MORE_DATA || status != ERROR_SUCCESS {
+            continue;
+        }
+        let executable_name = String::from_utf16_lossy(&name[..name_length as usize]);
+        let mut child_raw = std::ptr::null_mut();
+        let child_name = wide(&executable_name);
+        // SAFETY: child_name is terminated and the parent key remains open.
+        let status = unsafe { RegOpenKeyExW(key.0, child_name.as_ptr(), 0, KEY_READ, &mut child_raw) };
+        if status != ERROR_SUCCESS || child_raw.is_null() {
+            continue;
+        }
+        let child = RegistryKey(child_raw);
+        if let Some(executable) = registry_default_value(child.0) {
+            entries.push(RegistryApplication {
+                executable_name,
+                executable,
+            });
+        }
+    }
+}
+
+/// Read `App Paths` from both registry views available to the current user.
+/// No registry value is executed or treated as a target binding.
+pub fn registry_app_paths() -> Vec<RegistryApplication> {
+    let mut entries = Vec::new();
+    let sub_key = r"Software\Microsoft\Windows\CurrentVersion\App Paths";
+    registry_app_paths_from(HKEY_CURRENT_USER_RAW, sub_key, &mut entries);
+    registry_app_paths_from(HKEY_LOCAL_MACHINE_RAW, sub_key, &mut entries);
+    entries.sort_by_key(|entry| {
+        (
+            entry.executable_name.to_ascii_lowercase(),
+            entry.executable.to_ascii_lowercase(),
+        )
+    });
+    entries.dedup_by(|current, previous| {
+        current.executable_name.eq_ignore_ascii_case(&previous.executable_name)
+            && current.executable.eq_ignore_ascii_case(&previous.executable)
+    });
+    entries
+}
+
+/// Confirm both halves of a target identity immediately before a sensitive
+/// operation.  A reused pid or a window owned by another process fails closed.
+pub fn revalidate_target(
+    target: freefall_client_core::privacy::TargetBinding,
+    window_handle: isize,
+) -> Result<(), String> {
+    if window_handle == 0 {
+        return Err("target window is unavailable".to_string());
+    }
+    let observed_start_time = start_time(target.pid);
+    let (owner_pid, _) = owner_of(hwnd(window_handle));
+    if super::binding_matches(target, observed_start_time, owner_pid) {
+        Ok(())
+    } else {
+        Err(format!(
+            "stale or foreign target binding for pid {} and window {}",
+            target.pid, window_handle
+        ))
+    }
+}
+
 /// Full image path of a process (for `--private NAME`).
 pub fn image_path(pid: u32) -> Option<String> {
     let p = open(pid)?;
@@ -100,14 +406,30 @@ unsafe extern "system" fn collect(h: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-/// Every top-level window, topmost first.
-pub fn raw_windows() -> Vec<RawWindow> {
+fn top_level_handles() -> Vec<HWND> {
     let mut hwnds: Vec<HWND> = Vec::new();
     // SAFETY: the callback only pushes into `hwnds`, which outlives the call.
     if unsafe { EnumWindows(Some(collect), LPARAM(&mut hwnds as *mut Vec<HWND> as isize)) }.is_err() {
         return Vec::new();
     }
-    hwnds.into_iter().map(raw_window).collect()
+    hwnds
+}
+
+/// Every top-level window, topmost first, including hidden discovery candidates.
+pub fn raw_windows() -> Vec<RawWindow> {
+    top_level_handles().into_iter().map(raw_window).collect()
+}
+
+/// Fresh, topmost-first visibility snapshot for capture. The existing raw
+/// metadata and visibility checks still run for every visible window. Hidden
+/// entries would have been rejected by both capture and password scanning, so
+/// skip the expensive DWM/hosted-window requests for those entries only.
+pub(super) fn visible_raw_windows() -> Vec<RawWindow> {
+    top_level_handles().into_iter()
+        .filter(|&handle| unsafe { IsWindowVisible(handle) }.as_bool())
+        .map(raw_window)
+        .filter(|window| window.visible)
+        .collect()
 }
 
 pub fn class_name(h: HWND) -> String {
@@ -200,7 +522,7 @@ fn raw_window(h: HWND) -> RawWindow {
 
 /// Visible top-level windows with their app instance, topmost first.
 pub fn windows() -> Vec<(isize, WindowInfo)> {
-    winlist::window_infos(&raw_windows(), &start_time)
+    winlist::window_infos(&visible_raw_windows(), &start_time)
 }
 
 /// The real process probe for the frame guard.

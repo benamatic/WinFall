@@ -482,6 +482,7 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     public var session: String
     public var brain: String?
     public var provider: String?
+    public var provider_local: Bool? = nil
     public var decider: String?
     /// The brain's speech-to-text spec. Absent from older brains.
     public var stt: String? = nil

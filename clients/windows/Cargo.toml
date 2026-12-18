@@ -19,6 +19,11 @@ path = "src/bin/fixture.rs"
 
 [dependencies]
 freefall-client-core.workspace = true
+serde_json.workspace = true
+data-encoding = "=2.11.1"
+
+[dev-dependencies]
+tungstenite.workspace = true
 
 # Microsoft's own projection of the Windows API, pinned exactly (Cargo.lock
 # holds every transitive crate with its checksum). Only the features used.
@@ -27,6 +32,7 @@ freefall-client-core.workspace = true
 [target.'cfg(windows)'.dependencies.windows]
 version = "=0.62.2"
 features = [
+    "Win32_Devices_FunctionDiscovery",
     "Foundation",
     "Graphics",
     "Graphics_Capture",
@@ -40,8 +46,13 @@ features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Media_Speech",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Environment",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
@@ -51,8 +62,10 @@ features = [
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_Security_Cryptography",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]

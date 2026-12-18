@@ -1,0 +1,438 @@
+{
+  "schemaVersion": 1,
+  "manifestId": "winfall-windows-x64",
+  "product": "WinFall",
+  "channel": "development",
+  "generatedAt": "2026-12-18T07:39:08Z",
+  "keyRotation": {
+    "activeKeyId": "production-key-pending",
+    "acceptedKeyIds": [],
+    "overlapRequired": true,
+    "revocationUri": null
+  },
+  "releases": [
+    {
+      "version": "0.3.18",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.18-x64.msi",
+        "uri": "out/WinFall-0.3.18-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54644894,
+        "sha256": "c429b8b29d951e15dd90b6063096e4f5a7e30a2034679ca51f26f8a8e559e1cc"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.17",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.17-x64.msi",
+        "uri": "out/WinFall-0.3.17-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54636702,
+        "sha256": "c37f7102303d2686ae854ecda158e6cfa9a03a24b3be812bb0a7390279c77ec7"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.16",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.16-x64.msi",
+        "uri": "out/WinFall-0.3.16-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54624414,
+        "sha256": "216e325309645166be680b8a04a05ff75727c8fcf4c63a1850756a954a07ecaf"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.15",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.15-x64.msi",
+        "uri": "out/WinFall-0.3.15-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54603841,
+        "sha256": "10f26b84150206b6c2af1213194993663e2f904b77a434c0ebe2ada5e73e5435"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.14",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.14-x64.msi",
+        "uri": "out/WinFall-0.3.14-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54599667,
+        "sha256": "50bf5a11bab0802b5fc0d5e3490c73a0d4dca65adfdd9394e59416f9431d6e42"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.13",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.13-x64.msi",
+        "uri": "out/WinFall-0.3.13-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54583189,
+        "sha256": "235a0b25b8ab73520dd5ebbacb81e19c24a62140aa1a3be97071fcfe0487a150"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.12",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.12-x64.msi",
+        "uri": "out/WinFall-0.3.12-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54570805,
+        "sha256": "21a88d0cdee8d78e2138f227e6ef0c107512431ea412fd414df2b2b1894cb312"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.11",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.11-x64.msi",
+        "uri": "out/WinFall-0.3.11-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54505269,
+        "sha256": "b570b5f3b636342ad135ff8147c255e78dc3f1658c747668d56cbffeadf7d915"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.10",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.10-x64.msi",
+        "uri": "out/WinFall-0.3.10-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54505173,
+        "sha256": "85ad43006959d61d6aa25384d77e952bf05eef1cc04eee2b532eeb3af8ea0bbe"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.9",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.9-x64.msi",
+        "uri": "out/WinFall-0.3.9-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54488788,
+        "sha256": "8892a7e8e47e58b09407d508c399b9bf5802017de9d740d3b18ecbb6bd60397c"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.8",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.8-x64.msi",
+        "uri": "out/WinFall-0.3.8-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54460017,
+        "sha256": "ef3bb040ea47947983ea46b5b21e7f59e84720124bc19cb8adb00480ce184a05"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.7",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.7-x64.msi",
+        "uri": "out/WinFall-0.3.7-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54386289,
+        "sha256": "5525a316ed08145434e985d9e1e2053cc6bc4f25d6b7a9cc90a571e81fd36d3a"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.6",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.6-x64.msi",
+        "uri": "out/WinFall-0.3.6-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54386289,
+        "sha256": "9d506de5c02a94d393976ad7c18e67ef38c74816414fdedbb5dfb680a728075d"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.5",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.5-x64.msi",
+        "uri": "out/WinFall-0.3.5-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54390385,
+        "sha256": "7295f1fcad76e032e37783e694255c447e22686a72e1e51966fcffbe85589531"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.4",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/windows-port-checklist.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.4-x64.msi",
+        "uri": "out/WinFall-0.3.4-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 54382193,
+        "sha256": "b03e931d8af3b530c6588f42b75abdad6abe68e80d991e6b95525a3325eab03d"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    },
+    {
+      "version": "0.3.2",
+      "architecture": "windows-x64",
+      "minimumWindowsBuild": "10.0.17763",
+      "releaseNotesUri": "docs/release-notes/v0.3.0.md",
+      "rollbackOf": null,
+      "artifact": {
+        "fileName": "WinFall-0.3.2-x64.msi",
+        "uri": "out/WinFall-0.3.2-x64.msi",
+        "contentType": "application/x-msi",
+        "sizeBytes": 53507555,
+        "sha256": "df4b50c26e8618a5d43b610538e93eb1a8d5cc4a7fec5ff0db0788d8f543da9d"
+      },
+      "authenticode": {
+        "status": "unsigned-development",
+        "publisher": null,
+        "sha256Thumbprint": null
+      },
+      "signature": {
+        "status": "unsigned-development",
+        "algorithm": "Ed25519",
+        "keyId": null,
+        "value": null,
+        "signedBytes": "canonical-json:release-without-signature"
+      }
+    }
+  ],
+  "policy": {
+    "unsignedDevelopmentArtifacts": "inspect-only",
+    "productionRequiredSignatureStatus": "valid",
+    "productionRequiredAuthenticodeStatus": "valid",
+    "allowDowngrade": false,
+    "allowRollbackOnlyWhenExplicitlyPublished": true
+  }
+}

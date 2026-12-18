@@ -1,5 +1,6 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
@@ -81,13 +82,13 @@ def crop_png(frame, a):
 READS_ITS_FRAME = frozenset({"inspect"})
 
 
-def stale(cmd, frame, latest, now):
+def stale(cmd, frame, latest, now, *, grace_s=1.5):
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
     if cmd.verb in READS_ITS_FRAME:
         return False  # posts no input; its zoom comes from the turn's own frame (public #938)
     point = target(cmd, frame)
-    if not point or latest is frame or now - frame.t <= 1.5:
+    if not point or latest is frame or now - frame.t <= grace_s:
         return False
     if (frame.width, frame.height, frame.meta.get("display")) != (
         latest.width,
@@ -265,6 +266,7 @@ class WireSink(Executor):
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
         self.clipboard_said = False
+        self.early_plan = None
         # The brain's stop check (SessionBrain sets it): asked again after the
         # last await before a line is posted.
         self.stopping = lambda: False
@@ -272,6 +274,8 @@ class WireSink(Executor):
 
     async def execute(self, cmd, frame):
         s = self.s
+        if self.early_plan is not None and not self.early_plan.permitted(cmd):
+            return ExecResult(cmd, error="stale_target: unfinished speech superseded this plan")
         if self.scripted and not s.scripted_ok(s.mode):
             return ExecResult(cmd, error="dry_run_only")
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
@@ -288,8 +292,6 @@ class WireSink(Executor):
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
-            return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
@@ -318,18 +320,59 @@ class WireSink(Executor):
                 # element's centre if AX focus fails (ax_focus_failed).
                 item["ax_only"] = True
         decided = s.clock.now()
+        mode, generation, stop_epoch = s.mode, s.generation, s.stop_epoch
+        paced = (s.platform == "windows" and mode in ("background", "drive")
+                 and (cmd.verb in MUTATING or cmd.verb == "move") and not self.releasing())
+        waited = False
         await s.label("Working")
-        if self.stopping():
+        while paced and s.last_action_admitted is not None:
+            remaining = s.last_action_admitted + 60 / s.action_rate_per_minute - s.clock.now()
+            if remaining <= 0:
+                break
+            if (self.stopping() or s.stopping or s.stop_epoch != stop_epoch
+                    or s.generation != generation or s.mode != mode):
+                return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
+            if s.frame_hold(frame) is not None:
+                return ExecResult(cmd, error=s.held_message())
+            if self.early_plan is not None and not self.early_plan.permitted(cmd):
+                return ExecResult(cmd, error="stale_target: unfinished speech superseded this plan")
+            # Stop cancels the session task; poll the brain's independent
+            # interrupt flag too so release/steer need not wait for this slot.
+            waited = True
+            await asyncio.sleep(min(remaining, 0.025))
+        if self.stopping() or (not self.releasing() and (
+                s.stopping or s.stop_epoch != stop_epoch or s.generation != generation or s.mode != mode)):
             # A stop or interrupt landed while the label went out: post nothing.
             return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
+        if not self.releasing():
+            try:
+                s.validate_mode(mode)
+            except ValueError:
+                return ExecResult(cmd, error="mode_unavailable")
         if cmd.verb != "release" and not self.releasing() and s.frame_hold(frame) is not None:
             # A hold can arrive during the gate, confirmation or label. Even
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
+        # A fresh frame can arrive during the label send. Check the original
+        # command target at the last await before it is posted.
+        if stale(cmd, frame, s.ring.newest(), s.clock.now(), grace_s=0 if waited else 1.5):
+            return ExecResult(cmd, error="stale_target")
+        sent_early = self.early_plan is not None and not self.early_plan.committed
+        if sent_early:
+            if not self.early_plan.permitted(cmd):
+                return ExecResult(cmd, error="stale_target: unfinished speech superseded this plan")
+            self.early_plan.sent = True
+        if paced:
+            # An admitted command may have a partial effect even if its
+            # acknowledgement is lost. Spend the interval before sending.
+            s.last_action_admitted = s.clock.now()
         s.sent_cmd_id = s.cmd_id
+        s.effects.sent(s.cmd_id, s.current, s.generation, s.mode, frame.seq, cmd.verb, early=sent_early)
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
+        if sent_early:
+            self.early_plan.acknowledged = True
         if cmd.verb in MUTATING:
             acked = s.clock.now()
             s.acted.append((acked, cmd.verb, cmd.raw))
@@ -497,6 +540,12 @@ class SessionBrain(Brain):
         return el
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
+        early = self.executor.early_plan
+        if early is not None and not await early.dispatch(cmd):
+            self._not_run(cmd)
+            if assessment:
+                assessment.cancel()
+            return
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).

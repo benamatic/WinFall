@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import re
 import struct
 import sys
 import time
@@ -23,7 +24,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
-from ..brain.prompt import BACKGROUND_HINT
+from ..brain.prompt import BACKGROUND_HINT, WINDOWS_BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
@@ -41,6 +42,8 @@ from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
+from .effects import EffectJournal
+from .early_plan import EarlyPlan, complete_clause
 from . import routines
 
 HEADER = struct.Struct(">BdI")
@@ -51,6 +54,7 @@ GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 # Planners with a local process to start before the first request (Codex's
 # app-server). HTTP providers already reuse one pooled connection.
 WARM_VENDORS = {"chatgpt", "codex"}
+PREPARED_PROVIDER_MAX_AGE_S = 30.0
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
@@ -265,6 +269,11 @@ class Session:
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
+        self.desktop_drive_session = False
+        self.desktop_drive_approved = False
+        self.desktop_pending_frame = None
+        self.desktop_received_seq = 0
+        self.desktop_scope_hold = None
         self._publish_lock = asyncio.Lock()
         self._published_tasks: dict[int, tuple[str, bool, bool]] = {}
         self._last_note_id = 0
@@ -282,7 +291,13 @@ class Session:
         self.acting = False
         self.acting_owner = None
         self.current = None
+        self.generation = 0
+        self.effects = EffectJournal()
+        self.action_rate_per_minute = 60
+        self.last_action_admitted: float | None = None
         self.stopping = False
+        self.stop_epoch = 0
+        self.user_requests = asyncio.Lock()
         self.stopped = set()
         # Tasks whose last run ended on a question to the user (public #1164):
         # MCP reports them as needing input, not completed.
@@ -307,7 +322,14 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        self.early_action = None  # (transcript, task id), one reversible intent per recording
+        self.early_plan = None
+        self.early_preview = None
+        self.early_correction = None
+        self.speech_onset_frame = None
         self.warming = None  # the chosen provider getting ready (warm_provider)
+        self._prepared_provider = None
+        self._warm_claimed = False
         self.display = 0
         self.live = None
         # Live start attempts so far: a late stop of an older Live reports its
@@ -406,7 +428,7 @@ class Session:
             await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
 
     async def label(self, value):
-        if value in ("Paused", "Listening"):
+        if value in ("Paused", "Listening", "Steering"):
             self.held.clear()
         if value != self.status:
             self.status = value
@@ -442,6 +464,51 @@ class Session:
         to that app's pid and nowhere else."""
         return mode in ("dry-run", "guide") or (mode == "background" and bool(self.target_app) and not self.local)
 
+    @staticmethod
+    def valid_desktop_display(display):
+        def dimension(value):
+            return type(value) in (int, float) and 0 < value <= 10_000_000 and math.isfinite(value)
+        origin = display.get("origin")
+        return (display.get("id") == 1 and dimension(display.get("width_pt")) and dimension(display.get("height_pt"))
+                and dimension(display.get("scale")) and isinstance(origin, list) and len(origin) == 2
+                and all(type(v) in (int, float) and -10_000_000 <= v <= 10_000_000 and math.isfinite(v) for v in origin))
+
+    def accept_desktop_meta(self, data):
+        frame = self.desktop_pending_frame
+        if frame is None or frame.seq != data["seq"]:
+            return  # late metadata cannot change an already validated frame
+        display = self.displays[self.display]
+        w, h = display["width_pt"], display["height_pt"]
+        scale = data.get("scale")
+        matches = (type(data.get("display")) is int and data["display"] == self.display
+                   and type(data.get("width")) is int and data["width"] == frame.width
+                   and type(data.get("height")) is int and data["height"] == frame.height
+                   and "region" not in data and "windows" not in data
+                   and type(scale) in (int, float) and 0 < scale <= 10_000_000 and math.isfinite(scale)
+                   and abs(scale - frame.width / w) <= 0.000001
+                   and abs(w * frame.height - h * frame.width) <= 2 * max(w, h))
+        self.desktop_pending_frame = None
+        if not matches:
+            self.desktop_scope_hold = ("desktop Drive frame scope or layout did not match consent", self.clock.now())
+            self.ring.notify()
+            raise ValueError("desktop Drive requires full-screen aggregate frame metadata")
+        self.annotate_frame(frame, data)
+        self.desktop_scope_hold = None
+        if self.cfg.ring_size:
+            self._validated_jpeg = (frame.jpeg, frame.width, frame.height)
+        self.ring.push(frame, seq=frame.seq)
+
+    @staticmethod
+    def annotate_frame(frame, data):
+        frame.meta.update({k: data[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in data})
+        # Only a real capture time at or before this JPEG's client timestamp
+        # can prove the pixels are from after a previous input.
+        cap = data.get("captured")
+        ts = frame.meta.get("client_ts")
+        if (type(cap) in (int, float) and isinstance(ts, (int, float)) and 0 <= cap <= ts and math.isfinite(cap)):
+            frame.meta["captured"] = float(cap)
+        frame.meta["meta_received"] = True
+
     async def create(self, data):
         modes = data.get("modes", [])
         displays = data.get("displays", [])
@@ -454,9 +521,7 @@ class Session:
         ):
             raise ValueError("invalid display")
         self.modes = MODES.intersection(modes) | {"dry-run"}
-        self.consent = self.drive_consent(data.get("drive_consent"))
         self.mode = data.get("mode", "dry-run")
-        self.validate_mode(self.mode)
         if data.get("displays"):
             self.display = data["displays"][0]["id"]
         self.displays = {d["id"]: d for d in displays if isinstance(d, dict) and type(d.get("id")) is int}
@@ -480,6 +545,25 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        rate = data.get("action_rate_per_minute", 60)
+        if type(rate) is not int or rate not in (60, 120):
+            raise ValueError("action_rate_per_minute must be 60 or 120")
+        if rate == 120 and (platform != "windows" or not self.owner):
+            raise ValueError("120 actions per minute requires an explicit owner Windows session setting")
+        self.action_rate_per_minute = rate
+        desktop = data.get("desktop_drive_consent", False)
+        if type(desktop) is not bool:
+            raise ValueError("invalid desktop Drive consent")
+        if desktop:
+            if (platform != "windows" or not self.owner or self.mode != "drive" or data.get("drive_consent") is not True
+                    or self.target_app is not None or self.capture_mode != "screen" or len(displays) != 1
+                    or not self.valid_desktop_display(displays[0])):
+                raise ValueError("desktop Drive requires explicit owner consent and a full-screen virtual display")
+            self.desktop_drive_session = True
+            self.desktop_drive_approved = True
+            self.desktop_scope_hold = ("waiting for verified full-screen metadata", self.clock.now())
+        self.consent = self.drive_consent(data.get("drive_consent"))
+        self.validate_mode(self.mode)
         if data.get("app_notes") is False:
             self.app_notes = False
         await self.emit(
@@ -487,6 +571,7 @@ class Session:
             session=self.id,
             brain="freefall/0.2",
             provider=self.cfg.provider,
+            provider_local=egress.is_local("provider", self.cfg.provider, self.cfg),
             decider=self.cfg.decider,
             # The app names every company these send data to in its disclosure,
             # including for a brain it did not start (public #1250).
@@ -498,21 +583,57 @@ class Session:
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
-        if self.warming is None and split_spec(self.cfg.provider)[0] in WARM_VENDORS:
+        self.prepare_provider()
+
+    def prepared_provider(self, spec):
+        prepared = self._prepared_provider
+        if prepared is None:
+            return None
+        name, provider, started = prepared
+        expired = self.clock.now() - started > PREPARED_PROVIDER_MAX_AGE_S
+        if name != spec or (expired and (self.warming is None or self.warming.done())):
+            self._prepared_provider = None
+            return None
+        return provider
+
+    def prepare_provider(self):
+        """At session open or speech onset, prepare one local planner instance.
+
+        No model thread, turn, screenshot or audio is sent by this warm-up.
+        An unclaimed prepared instance expires so a later task gets a fresh
+        local discovery of the CLI and lockdown configuration.
+        """
+        if (split_spec(self.cfg.provider)[0] in WARM_VENDORS and self.prepared_provider(self.cfg.provider) is None
+                and (self.warming is None or self.warming.done())):
+            self._warm_claimed = False
             self.warming = asyncio.create_task(self.warm_provider())
 
     async def warm_provider(self):
-        """Get the configured planner ready while the user is still speaking:
-        for Codex, start its app-server now (shared, so a request that comes
-        first waits for this start instead of a second one). Only that local
-        process starts; nothing about the screen is sent. Any failure is left
-        for the first request to report, as before."""
+        if self._warm_claimed:
+            return  # an immediate task already prepared its own provider
+        provider = None
         try:
-            await get_provider(self.cfg.provider, self.cfg).warm()
+            spec = self.cfg.provider
+            provider = get_provider(spec, self.cfg)
+            self._prepared_provider = (spec, provider, self.clock.now())
+            await provider.warm()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if self._prepared_provider is not None and self._prepared_provider[1] is provider:
+                self._prepared_provider = None
             log(f"provider warm-up skipped: {type(exc).__name__}")
+
+    def task_provider(self, spec):
+        if spec == self.cfg.provider and split_spec(spec)[0] in WARM_VENDORS:
+            self._warm_claimed = True
+            prepared = self.prepared_provider(spec)
+            self._prepared_provider = None
+            if prepared is not None:
+                # Transfer the exact instance, including locally discovered
+                # launch arguments. The adapter serializes overlapping warm/start.
+                return prepared
+        return get_provider(spec, self.cfg)
 
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
@@ -536,10 +657,14 @@ class Session:
                 self.drop_audio()
                 self.audio_overflow = True
                 return
+            if not self.audio and self.responsive_windows():
+                self.prepare_provider()
+                frame = self.ring.newest()
+                self.speech_onset_frame = frame.seq if frame is not None and self.frame_hold(frame) is None else None
             self.audio.extend(payload)
             self.feed_early(payload)
             return
-        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
+        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq) or (self.desktop_drive_session and seq <= self.desktop_received_seq):
             raise ValueError("invalid frame kind or sequence")
         # An exact heartbeat can share the last accepted JPEG and its decoded
         # dimensions. The privacy mask and observation time can still change.
@@ -574,23 +699,30 @@ class Session:
                 except RuntimeError:
                     work.close()  # no event loop (unit tests)
             return
-        if self.cfg.ring_size:
+        if self.cfg.ring_size and not self.desktop_drive_session:
             self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
         meta = {"client_ts": ts, "display": self.display}
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
-        self.ring.push(
-            Frame(
+        frame = Frame(
                 payload,
                 w,
                 h,
                 self.clock.now(),
+                seq=seq,
                 changed=not prev or prev.jpeg != payload,
                 meta=meta,
-            ),
-            seq=seq,
         )
+        if self.desktop_drive_session:
+            # Pixels cannot reach the model or input dispatcher before their
+            # full-screen aggregate scope is verified by the following meta.
+            self.desktop_received_seq = seq
+            self.desktop_pending_frame = frame
+            self.desktop_scope_hold = ("waiting for verified full-screen metadata", self.clock.now())
+            self.ring.notify()
+        else:
+            self.ring.push(frame, seq=seq)
 
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
@@ -598,6 +730,13 @@ class Session:
     def drop_audio(self):
         """Discard the push to talk recording so far, and its early transcription."""
         self.audio.clear()
+        if self.early_plan is not None:
+            self.early_plan.abort()
+            self.early_plan = None
+        self.early_action = None
+        self.early_preview = None
+        self.early_correction = None
+        self.speech_onset_frame = None
         if self.early is not None:
             self.early.cancel()
             self.early = None
@@ -611,6 +750,75 @@ class Session:
             except Exception:
                 return  # a bad setting or STT: transcribe at release as before
         self.early.feed(payload, self.audio)
+
+    def responsive_windows(self):
+        return self.owner and self.platform == "windows" and split_spec(self.cfg.provider)[0] == "chatgpt"
+
+    async def maybe_early_intent(self):
+        """A stable complete clause can begin one provisional planner turn."""
+        if not self.responsive_windows() or not voice_stays_local(self.cfg) or self.early is None:
+            return
+        preview = self.early.preview()
+        provisional = self.early_plan
+        if provisional is not None and not provisional.aborted and not provisional.valid():
+            # A new sound invalidates the pause snapshot immediately; even a
+            # pending allowed scroll can no longer post for this generation.
+            provisional.abort()
+            async with self.user_requests:
+                if self.early_action is not None and self.current == self.early_action[1] and self.turn_busy():
+                    await self.cancel_for_steering(preserve_audio=True)
+            return
+        if preview is None:
+            return
+        text = clean_transcript(preview)
+        if not text or text == self.early_preview:
+            return
+        self.early_preview = text
+        await self.emit("computer.label.updated", label="Speech partial", detail=text)
+        # A clear correction prefix is enough to stop the old generation;
+        # the still-recording suffix is not enough to start a new action.
+        if (self.early_correction is None and self.current is not None and self.job is not None
+                and not self.stopping and not self.acting and self.turn_busy()
+                and re.match(r"^(?:actually\b|instead\b|no[, ]|wait\b|stop\b)", text.strip(), re.IGNORECASE)):
+            async with self.user_requests:
+                if self.early is not None and self.early.preview() == preview and self.current is not None and self.turn_busy():
+                    previous = await self.cancel_for_steering(preserve_audio=True)
+                    if previous is not None:
+                        self.early_correction = previous
+            return
+        normalized = text.strip().lower().rstrip(".!?").strip()
+        if self.early_action is not None or self.turn_busy() or self.guard_tripped():
+            return
+        # Preserve the exact instant scroll lane. A general complete clause
+        # starts the actual planner, whose pre-commit input lane is narrower.
+        intent = instant.match(normalized, platform=self.platform) if (
+            normalized in ("scroll up", "scroll down") and self.mode in ("background", "drive")
+        ) else None
+        if intent is None and not complete_clause(text):
+            return
+        # A Stop or replacement that arrived during the provisional event wins.
+        if self.early is None or self.early.preview() != preview or self.turn_busy():
+            return
+        epoch = self.stop_epoch
+        await self.emit("computer.label.updated", label="Early intent", detail=text)
+        if self.stop_epoch != epoch or self.early is None or self.early.preview() != preview or self.turn_busy():
+            return
+        self.request_pointer = None
+        if intent is not None:
+            started = self.start_instant(text, intent, user=True)
+        else:
+            early = self.early
+            provisional = EarlyPlan(text, self.mode, self.private_capture,
+                                    lambda: self.early is early and early.preview() == preview)
+            self.early_plan = provisional
+            try:
+                started = await self.start(text, user=True, speech_onset=self.speech_onset_frame, provisional=provisional)
+            except Exception:
+                provisional.abort()
+                self.early_plan = None
+                # A provider/start failure should not lose the recording.
+                return
+        self.early_action = (text, started["task_id"])
 
     async def transcribe(self, pcm: bytes) -> str:
         """The configured speech-to-text. When it cannot transcribe (no key,
@@ -640,7 +848,7 @@ class Session:
         tags dropped, a stop word stops, anything else is the user's task)."""
         await self.listen(b"", transcript=text)
 
-    async def listen(self, pcm, early=None, transcript: str | None = None):
+    async def listen(self, pcm, early=None, transcript: str | None = None, early_action=None, early_correction=None, speech_onset=None, early_plan=None):
         try:
             failure = None
             text = transcript
@@ -658,6 +866,8 @@ class Session:
             text = clean_transcript(text)
             if not text:
                 await self.emit("error", code="audio", message="No speech heard")
+                if early_correction is not None:
+                    await self.label("Paused")
                 return
             failure = "Speech recognized. Task did not start."
             if is_stop(text):
@@ -667,7 +877,30 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
-                await self.start(text, user=True)  # spoken by the user
+                if early_correction is not None:
+                    text = self.revised_request(early_correction, text)
+                if early_action is not None:
+                    previous, _ = early_action
+                    normalize = lambda value: value.strip().lower().rstrip(".!?").strip()
+                    if normalize(previous) == normalize(text):
+                        if early_plan is None:
+                            # The exact instant instruction is already running or ran.
+                            await self.emit("computer.label.updated", label="Speech committed", detail=text)
+                            return
+                        if not early_plan.aborted and self.current == early_action[1] and self.turn_busy():
+                            early_plan.commit()
+                            await self.emit("computer.label.updated", label="Speech committed", detail=text)
+                            return
+                    if early_plan is not None:
+                        early_plan.abort()
+                    if early_plan is not None and not early_plan.sent:
+                        text = (f"An earlier partial request {previous!r} was only planned; no input was sent. "
+                                f"My complete spoken request is {text!r}. Follow the complete request from the current screen.")
+                    else:
+                        text = (f"While I was speaking, the early reversible instruction {previous!r} was already submitted "
+                                f"and may have been applied. My complete spoken request is {text!r}. "
+                                "Use the current screen to continue or correct it. Do not repeat the earlier action unless requested.")
+                await self.submit_user(text, correction=early_action is not None or early_correction is not None, speech_onset=speech_onset)
         except MissingSTTKey as exc:
             await self.audio_error(
                 _fit(
@@ -708,6 +941,15 @@ class Session:
                 f"{type(exc).__name__}: {exc}"[:300],
                 fallback=failure is None,  # only when transcription itself failed
             )
+        finally:
+            if early_plan is not None and not early_plan.committed and not early_plan.aborted:
+                early_plan.abort()
+                if early_action is not None and self.current == early_action[1] and not self.stopping and self.turn_busy():
+                    await self.stop()
+            # A failed/empty continuation after a partial correction must not
+            # leave the client waiting for a replacement generation forever.
+            if early_correction is not None and self.status == "Steering" and not self.turn_busy():
+                await self.label("Paused")
 
     async def audio_error(self, short: str, detail: str, fallback: bool = False) -> None:
         """A push-to-talk failure: `short` is the whole line the app's overlay
@@ -722,6 +964,8 @@ class Session:
     async def receive(self, msg):
         if isinstance(msg, bytes):
             self.media(msg)
+            if self.early is not None:
+                await self.maybe_early_intent()
             return
         event = json.loads(msg)
         d = event["data"]
@@ -733,27 +977,12 @@ class Session:
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
                 ):
                     raise ValueError("invalid frame metadata")
+                if self.desktop_drive_session:
+                    self.accept_desktop_meta(d)
+                    return
                 for f in self.ring.latest(self.cfg.ring_size):
                     if f.seq == d["seq"]:
-                        f.meta.update(
-                            {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
-                        )
-                        # When the pixels were captured (client clock). Only a
-                        # real time at or before the frame's own `ts` counts:
-                        # _settle trusts it to place the frame after an input.
-                        cap = d.get("captured")
-                        ts = f.meta.get("client_ts")
-                        if (
-                            isinstance(cap, (int, float))
-                            and not isinstance(cap, bool)
-                            and math.isfinite(cap)
-                            and isinstance(ts, (int, float))
-                            and cap <= ts
-                        ):
-                            f.meta["captured"] = float(cap)
-                        # The JPEG comes first: until this arrives, _settle
-                        # cannot tell whether the frame says when it was captured.
-                        f.meta["meta_received"] = True
+                        self.annotate_frame(f, d)
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
@@ -781,7 +1010,12 @@ class Session:
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
                 early, self.early = self.early, None
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
+                early_action, self.early_action = self.early_action, None
+                early_plan, self.early_plan = self.early_plan, None
+                early_correction, self.early_correction = self.early_correction, None
+                speech_onset, self.speech_onset_frame = self.speech_onset_frame, None
+                self.early_preview = None
+                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early, early_action=early_action, early_correction=early_correction, speech_onset=speech_onset, early_plan=early_plan))
                 self.audio.clear()
             case "input.text.append":
                 replay = d.get("replay", False)
@@ -804,7 +1038,10 @@ class Session:
                     self.request_pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
-                    await self.start(d["text"], user=not replay)
+                    if not replay and not required and self.responsive_windows():
+                        await self.submit_user(d["text"])
+                    else:
+                        await self.start(d["text"], user=not replay)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -821,6 +1058,8 @@ class Session:
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 if "drive_consent" in d:
+                    if self.desktop_drive_session and d["drive_consent"] is not True:
+                        self.desktop_drive_approved = False
                     self.consent = self.drive_consent(d["drive_consent"])
                     if not self.consent and self.mode == "drive":
                         await self.stop()
@@ -830,8 +1069,12 @@ class Session:
                     # A result without a command id answers nothing this
                     # session sent: skip it, keep the others (public #1226).
                     current = getattr(self, "cmd_id", None)
-                    if current is not None and isinstance(r, dict) and r.get("cmd_id") == current:
-                        self.resolve(current, r)
+                    if isinstance(r, dict):
+                        # A late acknowledgement belongs to its own generation,
+                        # not whichever task happens to be current now.
+                        self.effects.acknowledge(r)
+                        if current is not None and r.get("cmd_id") == current:
+                            self.resolve(current, r)
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
@@ -989,7 +1232,7 @@ class Session:
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=model or self.task_provider(provider or cfg.provider),
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -1023,15 +1266,19 @@ class Session:
                 draw_visible="draw.visible" in self.capabilities and not self.local,
             ),
         )
-        if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
-            b.hints.append(BACKGROUND_HINT)
+        if planning and not self.local and self.mode == "background":
+            platform = resolve_platform(self.platform)
+            if platform == "macos":
+                b.hints.append(BACKGROUND_HINT)
+            elif platform == "windows":
+                b.hints.append(WINDOWS_BACKGROUND_HINT)
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
         # ax_focus (app text: a name and dialog text) is for the safety gate
         # only; the planner sees the app through the screenshot and the
         # element table. drive_consent is not the planner's business either.
-        state_hint = {k: v for k, v in self.state.items() if k not in ("ax_focus", "drive_consent")}
+        state_hint = {k: v for k, v in self.state.items() if k not in ("ax_focus", "drive_consent", "desktop_drive_consent")}
         if state_hint:
             b.hints.append("Client state (untrusted): " + json.dumps(state_hint)[:1024])
         if planning and self.memory:
@@ -1086,7 +1333,57 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
+    async def submit_user(self, text, *, correction=False, speech_onset=None):
+        """A Windows ChatGPT correction invalidates the previous generation.
+        No speculative old tool output survives the cancellation boundary."""
+        if not self.responsive_windows():
+            return await self.start(text, user=True)
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("empty task")
+        if is_stop(text):
+            await self.stop()
+            return None
+        async with self.user_requests:
+            onset = {"speech_onset": speech_onset} if speech_onset is not None else {}
+            if not self.turn_busy():
+                if correction:
+                    return await self.start(text, user=True, correction=True, **onset)
+                return await self.start(text, user=True, **onset)
+            previous = await self.cancel_for_steering()
+            if previous is None:
+                return None
+            try:
+                return await self.start(self.revised_request(previous, text), user=True, correction=True, **onset)
+            except Exception:
+                await self.label("Listening")
+                raise
+
+    @staticmethod
+    def revised_request(previous, text):
+        return (f"Previous user task (may be partly applied): {previous[:4000]}\n"
+                f"User's latest correction or direction: {text}\n"
+                "Follow the latest direction from the current screen, preserving completed work unless asked to change it.")
+
+    async def cancel_for_steering(self, preserve_audio=False):
+        if self.stopping or self.acting or self.current is None or self.job is None:
+            raise ValueError("busy, stop the active task first")
+        previous = self.tasks.get(self.current)
+        if previous is None:
+            raise ValueError("busy, stop the active task first")
+        epoch = self.stop_epoch
+        self.stopping = True
+        try:
+            if self.planning is not None:
+                self.planning.interrupt("user steering")
+            self.job.cancel()
+            await self.label("Steering")
+            await self.stop(notify=False, steering=True, preserve_audio=preserve_audio)
+            await self.publish_tasks()
+        finally:
+            self.stopping = False
+        return previous.title if self.stop_epoch == epoch else None
+
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, *, correction=False, speech_onset=None, provisional=None):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
@@ -1095,7 +1392,7 @@ class Session:
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
         routine = None
-        if user and key is None and provider is None:
+        if provisional is None and user and key is None and provider is None:
             routine = routines.match(self.routines, text)
             if routine and (
                 not self.private_capture or routine.target != self.target_app or (mode or self.mode) == "guide"
@@ -1104,7 +1401,7 @@ class Session:
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if routine is None and key is None and provider is None:
+        if provisional is None and routine is None and key is None and provider is None:
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
@@ -1126,6 +1423,13 @@ class Session:
         except Exception:
             self.mode = previous
             raise
+        if provisional is not None:
+            b.executor.early_plan = provisional
+            hint = ("The user is still speaking. Plan the complete clause now. For an explicit scroll request, "
+                    "put one bounded scroll in the requested direction first, without a preamble. In Guide, point or highlight first. "
+                    "Other commands wait for the final speech boundary; never infer additional instructions.")
+            b.hints.append(hint)
+            b.private_hints.append(hint)
         t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
         if self.telemetry:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
@@ -1134,9 +1438,12 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
-        if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
+        self.generation += 1
+        if provisional is None and not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
-        self.job = asyncio.create_task(self.plan(b, t, routine))
+        responsive = user and self.responsive_windows()
+        self.job = asyncio.create_task(self.plan(b, t, routine, correction=correction and responsive,
+                                                speech_onset=speech_onset if responsive else None))
         return self.describe(t)
 
     def note_frames_held(self, reason):
@@ -1164,6 +1471,8 @@ class Session:
         """
         if self.frames_held is not None:
             return self.frames_held
+        if self.desktop_scope_hold is not None:
+            return self.desktop_scope_hold
         frame = frame if frame is not None else self.ring.newest()
         if self._frame_hold and (frame is None or frame.meta.get("hold_generation", 0) != self._frame_generation):
             return self._frame_hold
@@ -1217,7 +1526,7 @@ class Session:
             await self.label("Listening")
             await self.publish_tasks()
 
-    async def plan(self, b, t, routine=None):
+    async def plan(self, b, t, routine=None, *, correction=False, speech_onset=None):
         candidate = None
         try:
             await self.publish_tasks()
@@ -1226,6 +1535,16 @@ class Session:
                 await self.fresh(allow_held=True)
                 self.planning = b
                 try:
+                    if type(speech_onset) is int and speech_onset > 0:
+                        hint = (f"Speech began when approved frame {speech_onset} was current. "
+                                "Use the latest supplied screenshot for every action; the onset frame may be stale.")
+                        b.hints.append(hint)
+                        b.private_hints.append(hint)
+                    if correction:
+                        hint = self.effects.correction_context(self.mode, self.generation)
+                        if hint:
+                            b.hints.append(hint)
+                            b.private_hints.append(hint)
                     if routine is None:
                         result = await b.run(t.title)
                     else:
@@ -1324,6 +1643,7 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
+        self.generation += 1
         self.job = asyncio.create_task(self.run_instant(t, intent, decider))
         return self.describe(t)
 
@@ -1416,6 +1736,12 @@ class Session:
         brain's own config allows it, and every client can withhold it."""
         if asked is not True:
             return False
+        if self.platform == "windows":
+            if not self.owner:
+                return False
+            if self.desktop_drive_session:
+                return self.desktop_drive_approved
+            return self.capture_mode == "app" and self.target_app is not None
         return self.owner or getattr(self.cfg, "drive_allowed", False) is True
 
     async def live_start(self, provider=None, speak=False):
@@ -1634,19 +1960,22 @@ class Session:
         self.job = asyncio.create_task(run())
         return self.job
 
-    async def stop(self, notify=True):
+    async def stop(self, notify=True, *, steering=False, preserve_audio=False):
+        if not steering:
+            self.stop_epoch += 1
         self.stopping = True
         try:
             cancelled = []
             tools = []
-            self.drop_audio()
-            self.audio_overflow = False
+            if not preserve_audio:
+                self.drop_audio()
+                self.audio_overflow = False
             if self.live is not None:
                 # Live act/draw/delegate tools, not the one calling stop (the
                 # Live `task stop` tool runs this and must finish it).
                 tools = self.live.cancel_tools()
             self.fresh_after = self.clock.now()
-            for job in (self.transcription, self.job):
+            for job in (self.job,) if preserve_audio else (self.transcription, self.job):
                 if job and not job.done() and job != asyncio.current_task():
                     job.cancel()
                     cancelled.append(job)

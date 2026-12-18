@@ -745,6 +745,21 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
     return line, fix
 
 
+def cmd_chatgpt_status(args):
+    """Machine-readable plan status for the Windows shell, no credential access."""
+    from .providers import chatgpt
+
+    cfg = load_config(getattr(args, "config", None))
+    codex = chatgpt.find_codex(cfg)
+    state = chatgpt.login_status(codex) if codex else "unavailable"
+    result = {"state": state, "available": codex is not None, "ready": state == "chatgpt"}
+    if args.json:
+        print(json.dumps(result, separators=(",", ":")))
+    else:
+        print(state)
+    return 0
+
+
 def agent_accounts_check(detect=None) -> list[str]:
     """`codex login status`, `claude auth status` and `agy login --status`, at
     once, each with a deadline; categories only, no credential file opened."""
@@ -1504,6 +1519,11 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     d.set_defaults(func=cmd_doctor)
 
+    cg = sub.add_parser("chatgpt-status", help="check the trusted Codex CLI's ChatGPT sign-in")
+    cg.add_argument("--config", help="TOML config path")
+    cg.add_argument("--json", action="store_true", help="machine-readable status category")
+    cg.set_defaults(func=cmd_chatgpt_status)
+
     m = sub.add_parser("models", help="list a provider's public models (OpenRouter, Vercel AI Gateway); no key is sent")
     m.add_argument("--config", help="TOML config path")
     m.add_argument("--provider", dest="catalog_vendor", required=True, choices=["openrouter", "vercel"])
@@ -1574,6 +1594,40 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"],
     )
     speech.set_defaults(func=cmd_speech_model)
+    transcribe = sub.add_parser("transcribe-wav", help="transcribe a WAV file with local speech-to-text")
+    transcribe.add_argument("wav", help="path to a 16-bit PCM WAV file")
+    transcribe.add_argument(
+        "--stt", default="parakeet:v3", help="installed local speech model (default: parakeet:v3)"
+    )
+    transcribe.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
+    transcribe.set_defaults(func=cmd_transcribe_wav)
+    listen = sub.add_parser(
+        "voice-listen", help="continuously listen on the microphone with local speech-to-text"
+    )
+    listen.add_argument(
+        "--stt", default="parakeet:v3", help="installed local speech model (default: parakeet:v3)"
+    )
+    listen.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
+    listen.add_argument("--stream-pcm", action="store_true", help="allow local PCM streaming when enabled by the shell through stdin")
+    listen.add_argument("--input-wav", help="read a local WAV fixture instead of the default microphone")
+    listen.add_argument("--microphone-device", default="default", help="stable input ID from voice-devices")
+    listen.add_argument("--hold-to-talk", action="store_true", help="open the microphone only during shell hold controls")
+    listen.add_argument(
+        "--max-utterance-s",
+        type=float,
+        default=20.0,
+        help="maximum seconds captured per utterance (default: 20; max: 120)",
+    )
+    listen.add_argument(
+        "--transcription-timeout-s",
+        type=float,
+        default=60.0,
+        help="maximum seconds allowed for one local transcription (default: 60; max: 300)",
+    )
+    listen.set_defaults(func=cmd_voice_listen)
+    devices = sub.add_parser("voice-devices", help="list local microphone input choices")
+    devices.add_argument("--json", action="store_true", help="machine-readable input device catalog")
+    devices.set_defaults(func=cmd_voice_devices)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
@@ -1803,10 +1857,68 @@ def exit_with_app(stdin=None) -> None:
     threading.Thread(target=watch, name="exit-with-app", daemon=True).start()
 
 
+def _windows_brain_environment() -> None:
+    """Read saved model choices when a Windows launcher has stale environment variables."""
+    if sys.platform != "win32":
+        return
+
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            for name in ("FREEFALL_PROVIDER", "FREEFALL_DECIDER", "FREEFALL_STT"):
+                if name in os.environ:
+                    continue
+                try:
+                    value, kind = winreg.QueryValueEx(key, name)
+                except OSError:
+                    continue
+                if isinstance(value, str) and value.strip():
+                    if kind == winreg.REG_EXPAND_SZ:
+                        value = winreg.ExpandEnvironmentStrings(value)
+                    os.environ[name] = value
+    except OSError:
+        pass  # The user may have no saved environment; normal config applies.
+
+
 def cmd_serve(args):
     from .server import serve
 
+    _windows_brain_environment()
     cfg = _config_from_args(args)
+    require_ollama = os.environ.get("FREEFALL_REQUIRE_LOCAL_OLLAMA") == "1"
+    require_chatgpt = os.environ.get("FREEFALL_REQUIRE_CHATGPT_PLAN") == "1"
+    if require_ollama and require_chatgpt:
+        raise ConfigError("select one planner for this WinFall brain")
+    if require_ollama:
+        from urllib.parse import urlsplit
+
+        from .config import _is_loopback, check_base_url
+
+        if split_spec(cfg.provider)[0] != "ollama":
+            raise ConfigError("the local Ollama brain requires an ollama: model")
+        url = cfg.base_url_unchecked("ollama")
+        try:
+            check_base_url("ollama", url)
+            if not _is_loopback(urlsplit(url).hostname):
+                raise ValueError("the Ollama base URL must use a loopback host")
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        from .audio.stt import voice_stays_local
+
+        if cfg.decider != "local" or not voice_stays_local(cfg):
+            raise ConfigError("the local Ollama brain requires the local safety checker and on-device speech-to-text")
+    if require_chatgpt:
+        from .audio.stt import voice_stays_local
+        from .providers import chatgpt
+
+        if split_spec(cfg.provider)[0] != "chatgpt" or cfg.decider != "local" or not voice_stays_local(cfg):
+            raise ConfigError("the ChatGPT plan brain requires a chatgpt: planner, local safety checker and on-device speech-to-text")
+        codex = chatgpt.find_codex(cfg)
+        if not codex:
+            raise ConfigError(chatgpt.INSTALL_HINT)
+        if chatgpt.login_status(codex) != "chatgpt":
+            raise ConfigError(chatgpt.SIGN_IN_HINT)
     if getattr(args, "runs_dir", None):
         cfg.log_sessions = True
     if getattr(args, "only_named_hosted", False):
@@ -1818,14 +1930,27 @@ def cmd_serve(args):
         print(f"note: {cfg.provider_note}", flush=True)
     for note in serve_notes(cfg):
         print(f"note: {note}", flush=True)
-    if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
-        exit_with_app()
     from .audio import local_speech
 
     if local_speech.is_local(cfg.stt):
         if why := local_speech.problem(cfg.stt):
             print(f"note: push to talk will not work yet. {why}", flush=True)
-        local_speech.preload(cfg.stt)
+        # Windows' always-on listener owns its own speech runtime. Loading
+        # NumPy/ONNX concurrently with the first screenshot's Pillow imports
+        # can stall the native DLL loader in this per-run planner process.
+        # Persistent Windows PCM sessions initialize once on the caller thread,
+        # before starting the WebSocket listener or stdin lifetime watcher.
+        if sys.platform != "win32":
+            local_speech.preload(cfg.stt)
+        elif os.environ.get("FREEFALL_STREAM_PCM") == "1":
+            if not (require_ollama or require_chatgpt):
+                raise ConfigError("streaming microphone requires a verified WinFall planner configuration with local speech")
+            try:
+                local_speech.preload_on_caller(cfg.stt)
+            except Exception as exc:
+                raise ConfigError(f"local microphone speech model is unavailable: {type(exc).__name__}") from exc
+    if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+        exit_with_app()
     if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
         from .point import PointerError, pointer_url
 
@@ -1921,6 +2046,389 @@ def cmd_speech_model(args):
         return 1
     print("ready", flush=True)
     return 0
+
+
+def cmd_transcribe_wav(args) -> int:
+    """Transcribe one WAV file with an installed on-device speech model."""
+    from .audio import local_speech
+    from .audio.sources import read_wav
+    from .audio.stt import normalize_language
+
+    if not local_speech.is_local(args.stt):
+        print(f"error: STT {args.stt!r} is not a local speech model", file=sys.stderr)
+        return 2
+    if why := local_speech.problem(args.stt):
+        print(f"error: {why}", file=sys.stderr)
+        return 2
+
+    try:
+        language = normalize_language(args.stt_language)
+        pcm, rate = read_wav(args.wav)
+        transcription = local_speech.LocalTranscription(args.stt, language)
+        transcript = asyncio.run(transcription.transcribe(pcm, rate))
+    except Exception as exc:  # noqa: BLE001 - CLI errors belong on stderr, without a traceback
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    print(json.dumps({"transcript": transcript}, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
+def _voice_listen_event(event: str, **fields: object) -> None:
+    """Write one machine-readable lifecycle or transcript event."""
+    payload = {"event": event, **fields}
+    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
+def _watch_stdin_eof(loop: asyncio.AbstractEventLoop, stopped: asyncio.Event) -> None:
+    """Signal EOF without making asyncio wait on a Windows pipe or console."""
+    try:
+        stream = getattr(sys.stdin, "buffer", sys.stdin)
+        while stream.read(4096):
+            pass
+    finally:
+        loop.call_soon_threadsafe(stopped.set)
+
+
+def _watch_voice_commands(loop, stopped, set_streaming, set_hold=None) -> None:
+    """Read shell controls on the pipe thread; only the event loop changes listener state."""
+    try:
+        for line in sys.stdin:
+            try:
+                command = json.loads(line)
+                if command.get("type") == "stream" and isinstance(command.get("enabled"), bool):
+                    loop.call_soon_threadsafe(set_streaming, command["enabled"])
+                elif (set_hold is not None and command.get("type") == "hold"
+                      and type(command.get("pressed")) is bool and type(command.get("cancel", False)) is bool):
+                    loop.call_soon_threadsafe(set_hold, command["pressed"], command.get("cancel", False))
+            except (ValueError, AttributeError):
+                continue
+    finally:
+        loop.call_soon_threadsafe(stopped.set)
+
+
+VOICE_MIC_FRAME_TIMEOUT_S = 5.0
+VOICE_NO_SPEECH_REPORT_S = 15.0
+VOICE_LISTEN_HANGOVER_MS = 1000
+
+
+class HoldVoiceState:
+    """One current key state, coalescing rapid transitions without queuing recordings."""
+
+    def __init__(self):
+        self.pressed = False
+        self.revision = 0
+        self.cancelled = 0
+        self.changed = asyncio.Event()
+
+    def set(self, pressed: bool, cancel: bool = False):
+        if cancel:
+            self.cancelled += 1
+            pressed = False
+        if cancel or pressed != self.pressed:
+            self.pressed = pressed
+            self.revision += 1
+            self.changed.set()
+
+    async def wait_change(self, revision, stopped):
+        if self.revision != revision or stopped.is_set():
+            return
+        self.changed.clear()
+        operations = {asyncio.create_task(self.changed.wait()), asyncio.create_task(stopped.wait())}
+        try:
+            await asyncio.wait(operations, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in operations:
+                task.cancel()
+            await asyncio.gather(*operations, return_exceptions=True)
+
+
+async def _hold_to_talk_loop(args, stopped, hold, stream_state, emit_pcm, transcription, source_factory):
+    from .audio.sources import resample
+    from .audio.utterance import clean_transcript, heard_speech
+
+    def ready():
+        _voice_listen_event("hold-ready")
+
+    ready()
+    while not stopped.is_set():
+        if not hold.pressed:
+            await hold.wait_change(hold.revision, stopped)
+            continue
+        revision, cancelled = hold.revision, hold.cancelled
+        streaming, epoch = stream_state()
+        captured = bytearray()
+        rate = 16000
+        limit = int(args.max_utterance_s * rate) * 2
+        _voice_listen_event("speech-start", status="Talk shortcut held; listening.")
+        async with aclosing(source_factory()) as source:
+            while hold.revision == revision and not stopped.is_set() and len(captured) < limit:
+                next_chunk = asyncio.create_task(source.__anext__())
+                key_changed = asyncio.create_task(hold.wait_change(revision, stopped))
+                operations = {next_chunk, key_changed}
+                try:
+                    done, _ = await asyncio.wait(operations, timeout=VOICE_MIC_FRAME_TIMEOUT_S,
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        raise RuntimeError("The selected microphone returned no frames while Talk was held.")
+                    if hold.revision != revision or stopped.is_set():
+                        break
+                    if next_chunk not in done:
+                        continue
+                    try:
+                        pcm, source_rate = next_chunk.result()
+                    except StopAsyncIteration:
+                        break
+                    pcm = resample(pcm, source_rate, rate)[:limit - len(captured)]
+                    if not pcm:
+                        continue
+                    if not captured:
+                        _voice_listen_event("listening")
+                        if streaming:
+                            _voice_listen_event("audio-start")
+                    captured.extend(pcm)
+                    if streaming:
+                        emit_pcm(pcm, rate)
+                finally:
+                    for operation in operations:
+                        operation.cancel()
+                    await asyncio.gather(*operations, return_exceptions=True)
+        # Close input at the limit even if the key is still held. Only a real
+        # release commits; no repeated utterance can start from the same press.
+        await hold.wait_change(revision, stopped)
+        current = (not stopped.is_set() and hold.revision == revision + 1 and not hold.pressed
+                   and hold.cancelled == cancelled and stream_state() == (streaming, epoch))
+        if current and captured:
+            if streaming:
+                _voice_listen_event("audio-end")
+            elif heard_speech(captured, rate):
+                _voice_listen_event("transcribing", status="Transcribing speech locally...")
+                result = asyncio.create_task(transcription.transcribe(bytes(captured), rate))
+                interrupted = asyncio.create_task(hold.wait_change(hold.revision, stopped))
+                try:
+                    done, _ = await asyncio.wait({result, interrupted}, timeout=args.transcription_timeout_s,
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        raise TimeoutError("local transcription timed out")
+                    if (result in done and not stopped.is_set() and hold.cancelled == cancelled
+                            and stream_state() == (streaming, epoch)):
+                        text = clean_transcript(result.result())
+                        if text:
+                            _voice_listen_event("transcript", text=text)
+                except Exception as exc:  # preserve the listener for another hold
+                    _voice_listen_event("error", error=f"transcription failed: {exc}")
+                finally:
+                    result.cancel()
+                    interrupted.cancel()
+                    await asyncio.gather(result, interrupted, return_exceptions=True)
+        if not stopped.is_set():
+            ready()
+
+
+async def _voice_listen_async(args, *, initial_streaming: bool = False) -> int:
+    """Continuously transcribe local microphone utterances as compact JSONL."""
+    stop_reason = "stdin"
+    return_code = 0
+    partial = None
+    try:
+        from .audio import local_speech
+        from .audio.incremental import IncrementalTranscriber
+        from .audio.sources import mic_chunks, resample, wav_chunks
+        from .audio.stt import normalize_language
+        from .audio.vad import EnergyVAD, rms_dbfs
+
+        if not local_speech.is_local(args.stt):
+            raise ValueError(f"STT {args.stt!r} is not a local speech model")
+        if why := local_speech.problem(args.stt):
+            raise ValueError(why)
+        if args.max_utterance_s <= 0 or args.max_utterance_s > 120:
+            raise ValueError("--max-utterance-s must be greater than 0 and no more than 120")
+        if args.transcription_timeout_s <= 0 or args.transcription_timeout_s > 300:
+            raise ValueError("--transcription-timeout-s must be greater than 0 and no more than 300")
+
+        language = normalize_language(args.stt_language)
+        transcription = local_speech.LocalTranscription(args.stt, language)
+        await transcription.warm()
+        _voice_listen_event("ready", stt=args.stt)
+
+        loop = asyncio.get_running_loop()
+        stopped = asyncio.Event()
+        stream_enabled = initial_streaming and args.stream_pcm
+        stream_epoch = 0
+        hold = HoldVoiceState() if args.hold_to_talk else None
+
+        def set_streaming(enabled: bool) -> None:
+            nonlocal stream_enabled, stream_epoch
+            enabled = enabled and args.stream_pcm
+            if stream_enabled != enabled:
+                stream_enabled = enabled
+                stream_epoch += 1
+                if hold is not None:
+                    hold.set(False, True)
+
+        def emit_pcm(pcm: bytes, rate: int) -> None:
+            import base64
+
+            pcm = resample(pcm, rate, 24000)
+            for offset in range(0, len(pcm), 24000):
+                _voice_listen_event("audio-chunk", pcm=base64.b64encode(pcm[offset:offset + 24000]).decode("ascii"))
+
+        # A console has no meaningful EOF until it is closed; Ctrl+C remains
+        # the interactive stop. Redirected stdin is watched in a daemon thread
+        # because Windows selectors cannot wait on console/pipe handles.
+        if not sys.stdin.isatty():
+            import threading
+
+            threading.Thread(
+                target=_watch_voice_commands if args.stream_pcm or hold is not None else _watch_stdin_eof,
+                args=(loop, stopped, set_streaming, hold.set if hold is not None else None)
+                    if args.stream_pcm or hold is not None else (loop, stopped),
+                name="voice-listen-stdin",
+                daemon=True,
+            ).start()
+
+        def audio_source():
+            return (wav_chunks(args.input_wav) if args.input_wav
+                    else mic_chunks() if args.microphone_device == "default"
+                    else mic_chunks(device_id=args.microphone_device))
+
+        if hold is not None:
+            await _hold_to_talk_loop(args, stopped, hold, lambda: (stream_enabled, stream_epoch),
+                                     emit_pcm, transcription, audio_source)
+            return 0
+
+        vad = EnergyVAD(max_utterance_s=args.max_utterance_s, hangover_ms=VOICE_LISTEN_HANGOVER_MS)
+        received_audio = False
+        quiet_seconds = 0.0
+        peak_db = -120.0
+        speaking = False
+        streaming_utterance = False
+        utterance_epoch = 0
+        async with aclosing(audio_source()) as source:
+            while not stopped.is_set():
+                next_chunk = asyncio.create_task(source.__anext__())
+                stop_wait = asyncio.create_task(stopped.wait())
+                done, _ = await asyncio.wait(
+                    {next_chunk, stop_wait},
+                    timeout=VOICE_MIC_FRAME_TIMEOUT_S,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    next_chunk.cancel()
+                    stop_wait.cancel()
+                    await asyncio.gather(next_chunk, stop_wait, return_exceptions=True)
+                    raise RuntimeError(
+                        "No audio frames received from the default microphone. "
+                        "Check Windows input device and restart listening."
+                    )
+                if stop_wait in done:
+                    next_chunk.cancel()
+                    await asyncio.gather(next_chunk, return_exceptions=True)
+                    stop_reason = "stdin"
+                    break
+                stop_wait.cancel()
+                await asyncio.gather(stop_wait, return_exceptions=True)
+                try:
+                    pcm, rate = next_chunk.result()
+                except StopAsyncIteration:
+                    stop_reason = "microphone-closed"
+                    break
+
+                if rate != 16000:
+                    pcm, rate = resample(pcm, rate, 16000), 16000
+                if speaking and streaming_utterance and stream_enabled and utterance_epoch == stream_epoch:
+                    emit_pcm(pcm, rate)
+                if not received_audio:
+                    _voice_listen_event("listening")
+                    received_audio = True
+                quiet_seconds += len(pcm) / (2 * rate)
+                peak_db = max(peak_db, rms_dbfs(pcm))
+                for boundary in vad.feed(pcm, emit_speech=False):
+                    quiet_seconds = 0.0
+                    peak_db = -120.0
+                    speaking = boundary.kind == "start"
+                    if speaking:
+                        _voice_listen_event("speech-start", status="Speech detected; listening to the utterance.")
+                        streaming_utterance = stream_enabled
+                        utterance_epoch = stream_epoch
+                        if streaming_utterance:
+                            _voice_listen_event("audio-start")
+                            emit_pcm(vad.utterance(), rate)
+                        else:
+                            partial = IncrementalTranscriber(
+                                transcription, rate,
+                                lambda result: _voice_listen_event(
+                                    "partial", text=result.text, stable=result.stable,
+                                    revision=result.revision, audio_s=result.audio_seconds,
+                                ),
+                            )
+                    if boundary.kind != "end" or not boundary.pcm:
+                        continue
+                    if partial is not None:
+                        partial.close()
+                        partial = None
+                    if streaming_utterance:
+                        if stream_enabled and utterance_epoch == stream_epoch:
+                            _voice_listen_event("audio-end")
+                        streaming_utterance = False
+                        continue
+                    _voice_listen_event("transcribing", status="Transcribing speech locally...")
+                    try:
+                        text = await asyncio.wait_for(
+                            transcription.transcribe(boundary.pcm, rate),
+                            timeout=args.transcription_timeout_s,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - keep JSONL machine-readable
+                        _voice_listen_event("error", error=f"transcription failed: {exc}")
+                        continue
+                    text = (text or "").strip()
+                    if text:
+                        _voice_listen_event("transcript", text=text)
+                    else:
+                        _voice_listen_event("input-level", status="Listening; no words were recognized in the utterance.")
+                if speaking and partial is not None:
+                    partial.offer(vad.utterance_samples, vad.utterance)
+                if quiet_seconds >= VOICE_NO_SPEECH_REPORT_S and not speaking:
+                    threshold = max(vad.min_db, vad.noise_db + vad.margin_db)
+                    _voice_listen_event(
+                        "input-level",
+                        status=f"Microphone receiving audio; no speech detected (peak {peak_db:.0f} dBFS, "
+                               f"threshold {threshold:.0f} dBFS). Check the Windows input level.",
+                    )
+                    quiet_seconds = 0.0
+                    peak_db = -120.0
+    except KeyboardInterrupt:
+        stop_reason = "interrupt"
+        return_code = 130
+    except Exception as exc:  # noqa: BLE001 - CLI errors must not emit a traceback
+        _voice_listen_event("error", error=str(exc))
+        stop_reason = "error"
+        return_code = 2
+    finally:
+        if partial is not None:
+            partial.close()
+        _voice_listen_event("stopped", reason=stop_reason)
+    return return_code
+
+
+def cmd_voice_listen(args) -> int:
+    """Listen until stdin closes or Ctrl+C, emitting local transcript JSONL."""
+    return asyncio.run(_voice_listen_async(args))
+
+
+def cmd_voice_devices(args) -> int:
+    from .audio.sources import input_devices
+    try:
+        devices = input_devices()
+        if args.json:
+            print(json.dumps(devices, ensure_ascii=True), flush=True)
+        else:
+            for device in devices:
+                print(device["name"])
+        return 0
+    except Exception as exc:  # no credentials or device contents are read
+        print(f"error: input device discovery unavailable ({type(exc).__name__})", file=sys.stderr)
+        return 2
 
 
 def cmd_mcp(args):

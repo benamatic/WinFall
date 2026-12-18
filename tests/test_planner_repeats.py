@@ -106,3 +106,33 @@ def test_app_skips_just_the_repeated_line_and_finishes_the_check(rest):
             await s.close()
 
     asyncio.run(run())
+
+
+def test_windows_transient_screen_changes_do_not_reset_a_settled_repeat():
+    brain, _, backend, _ = _live('click 746 519\n', max_turns=5)
+    brain.cfg.platform = "windows"
+    execute = brain.executor.execute
+
+    async def animated(cmd, frame):
+        result = await execute(cmd, frame)
+        brain.ring.push(Frame(b"transient", frame.width, frame.height, frame.t))
+        brain.ring.push(Frame(b"settled", frame.width, frame.height, frame.t))
+        return result
+
+    brain.executor.execute = animated
+    result = asyncio.run(brain.run("select a button"))
+    assert result.status == "stuck"
+    assert _clicks(backend) == 2
+
+
+def test_windows_spoken_answer_does_not_need_visual_verification():
+    brain, _, _, _ = _live('say "hello"\ndone "answered"\n', max_turns=3)
+    brain.cfg.platform = "windows"
+
+    async def unexpected_verification(summary):
+        raise AssertionError("spoken answers do not change the target screen")
+
+    brain._verify_done = unexpected_verification
+    result = asyncio.run(brain.run("say hello"))
+    assert result.status == "done"
+    assert brain.said == ["hello"]

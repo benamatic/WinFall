@@ -83,7 +83,7 @@ fn reader_gone() -> io::Error {
 /// in progress", os error 997), which ended the session. Instead one thread
 /// blocks in `read` with no timeout and hands each chunk over a channel;
 /// `recv` waits on the channel for at most its timeout. Writes stay blocking
-/// writes on the socket, as before. Dropping the pipe shuts the socket down;
+/// writes on the socket, with a finite deadline on Windows. Dropping the pipe shuts the socket down;
 /// the thread ends when the brain closes its end (on Windows, a shutdown does
 /// not wake a read that is already blocked, so a brain that hangs with the
 /// socket open keeps one parked thread until it closes or exits).
@@ -202,7 +202,13 @@ impl Read for Pipe {
 
 impl Write for Pipe {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.tcp.write(bytes)
+        self.tcp.write(bytes).map_err(|error| {
+            if cfg!(windows) && matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                io::Error::other("brain socket write timed out")
+            } else {
+                error
+            }
+        })
     }
     fn flush(&mut self) -> io::Result<()> {
         self.tcp.flush()
@@ -226,6 +232,8 @@ impl WsTransport {
         let addr = loopback_addr(url)?;
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
         stream.set_nodelay(true).ok();
+        #[cfg(windows)]
+        stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
         let mut pipe = Pipe::new(stream).map_err(|e| e.to_string())?;
         pipe.block_until = Some(deadline_after(timeout));
         let (mut ws, _resp) = tungstenite::client::client(url, pipe).map_err(|e| format!("handshake failed: {e}"))?;
@@ -428,6 +436,19 @@ mod tests {
         );
         assert_eq!(t.recv(Duration::from_millis(20)).unwrap(), None);
         assert_eq!(t.socket_read_timeout(), None);
+        drop(t);
+        brain.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ws_keeps_a_finite_socket_write_timeout() {
+        let (url, brain) = brain(|mut ws| {
+            let _ = ws.read();
+        });
+        let mut t = WsTransport::connect(&url, Duration::from_millis(500)).unwrap();
+        assert_eq!(t.ws.get_ref().tcp.write_timeout().unwrap(), Some(Duration::from_millis(500)));
+        t.send_text("hello".into()).unwrap();
         drop(t);
         brain.join().unwrap();
     }

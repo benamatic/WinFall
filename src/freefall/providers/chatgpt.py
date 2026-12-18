@@ -41,6 +41,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections import deque
 from glob import glob
 from pathlib import Path
@@ -54,8 +55,8 @@ MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
 
 TOOL_DESCRIPTION = (
-    "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
-    'Freefall grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
+    "Hand Freefall the next command lines to run on the user's computer. Each string is one command in the "
+    'Freefall grammar from your instructions (for example: click 412 230, type "hello", '
     'done "summary"). Freefall checks every line with its safety gate before anything happens.'
 )
 TOOL_SPEC: dict[str, Any] = {
@@ -171,6 +172,17 @@ _SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 def _candidate_dirs(home: Path) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
+    if sys.platform == "win32":
+        from .windows_trust import codex_package_dirs
+
+        local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
+        return [
+            *codex_package_dirs(),
+            str(local / "Programs/Codex"),
+            str(home / ".local/bin"),
+            str(home / ".cargo/bin"),
+            str(local / "Microsoft/WindowsApps"),
+        ]
     dirs = [
         str(home / ".local/bin"),
         "/opt/homebrew/bin",
@@ -186,6 +198,8 @@ def _candidate_dirs(home: Path) -> list[str]:
 
 def ownership_issue() -> str | None:
     """Windows needs a native ownership check before we can trust a CLI."""
+    if sys.platform == "win32":
+        return None
     if not hasattr(os, "getuid"):
         return (
             "Freefall could not find a trusted Codex CLI because file ownership checks "
@@ -196,6 +210,10 @@ def ownership_issue() -> str | None:
 
 def _safe_owner(path: Path) -> bool:
     """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    if sys.platform == "win32":
+        from .windows_trust import safe_owner
+
+        return safe_owner(path)
     if ownership_issue():
         return False
     try:
@@ -220,6 +238,8 @@ def trusted_executable(path: str | Path) -> str | None:
         return None
     if not real.is_file() or not os.access(real, os.X_OK):
         return None
+    if sys.platform == "win32" and real.suffix.lower() != ".exe":
+        return None  # a native CLI, never a shell wrapper from PATH
     if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
         return str(p)
     return None
@@ -260,7 +280,7 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         if folder in seen or not _safe_owner(Path(folder)):
             continue
         seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
+        found = trusted_executable(os.path.join(folder, "codex.exe" if sys.platform == "win32" else "codex"))
         if found:
             return found
     return None
@@ -297,11 +317,17 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
     out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    system_dirs = _SYSTEM_PATH
+    if sys.platform == "win32":
+        windows_keys = {"SYSTEMROOT", "WINDIR", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "TEMP", "TMP"}
+        out.update({k: v for k, v in env.items() if k.upper() in windows_keys})
+        system = Path(env.get("SystemRoot") or env.get("SYSTEMROOT") or r"C:\Windows")
+        system_dirs = [str(system / "System32"), str(system)]
     folders = [
         os.path.dirname(codex),
         os.path.dirname(os.path.realpath(codex)),
         *_candidate_dirs(home or Path.home()),
-        *_SYSTEM_PATH,
+        *system_dirs,
     ]
     path: list[str] = []
     for f in folders:
@@ -323,6 +349,7 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
             stdin=subprocess.DEVNULL,
             env=child_env(argv[0]),
             cwd=str(Path.home()),
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -491,6 +518,7 @@ class ProcessTransport(Transport):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=32 * 1024 * 1024,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
         except OSError as exc:
             raise ProviderError(f"could not start the Codex CLI ({exc.strerror or exc})") from exc
@@ -764,6 +792,7 @@ class ChatGPTProvider:
         self._argv = argv
         self._factory = transport_factory
         self.turn_timeout_s = turn_timeout_s
+        self._startup_lock = asyncio.Lock()
         self.timing = StreamTiming()
 
     def _launch(self) -> list[str]:
@@ -774,13 +803,18 @@ class ChatGPTProvider:
         return self._argv
 
     async def _client(self) -> CodexClient:
-        argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
-        if self.workdir:
-            Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
-        client = await shared_client(argv, self.workdir, self._factory)
-        if not client.account:
-            raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
-        return client
+        # A task can claim its prepared provider while speech-onset warming is
+        # still discovering the local CLI. Both callers must use one discovery.
+        async with self._startup_lock:
+            argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
+            if self.workdir:
+                Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+            client = await shared_client(argv, self.workdir, self._factory)
+            if not client.account:
+                raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
+            if client.account.get("type") != "chatgpt":
+                raise ProviderError(f"the Codex CLI is not signed in with a ChatGPT plan. {SIGN_IN_HINT}")
+            return client
 
     async def warm(self) -> None:
         """Start the shared app-server now (no thread, no turn, nothing sent

@@ -19,6 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::owner::{self, Place};
+use freefall_client_core::runner::is_chatgpt_plan;
 
 /// How long a brain may take to listen. Its first start can be slow while
 /// Windows scans the files; the Start menu entry waits as long.
@@ -55,7 +56,34 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
         // A brain given an owner token serves only the app holding it.
         // The brain reads it once and removes it from its environment.
         .env(owner::TOKEN_ENV, token);
+    // Keep Ollama local even when a user has enabled a hosted provider for a
+    // different capability. Explicit hosted-provider selection remains
+    // controlled by the brain's existing `--only-named-hosted` policy.
+    cmd.env("OLLAMA_NO_CLOUD", "1");
     cmd
+}
+
+/// Launch the explicitly selected provider with its matching local-speech
+/// policy. The guards are mutually exclusive, including inherited env.
+fn configure_selected(cmd: &mut Command, provider: &str, stream_pcm: bool) {
+    cmd.args(["--provider", provider]);
+    let policy = if provider.starts_with("ollama:") {
+        Some("FREEFALL_REQUIRE_LOCAL_OLLAMA")
+    } else if is_chatgpt_plan(provider) {
+        Some("FREEFALL_REQUIRE_CHATGPT_PLAN")
+    } else {
+        None
+    };
+    if let Some(policy) = policy {
+        cmd.args(["--decider", "local", "--stt", "parakeet:v3"])
+            .env_remove("FREEFALL_REQUIRE_LOCAL_OLLAMA")
+            .env_remove("FREEFALL_REQUIRE_CHATGPT_PLAN")
+            .env_remove("FREEFALL_STREAM_PCM")
+            .env(policy, "1");
+        if stream_pcm {
+            cmd.env("FREEFALL_STREAM_PCM", "1");
+        }
+    }
 }
 
 /// Whether something accepts connections at `addr`.
@@ -215,8 +243,17 @@ pub fn ensure(url: &str, exe: &Path, wait: Duration) -> Result<Ensured, String> 
     ensure_with(url, exe, wait, owner::from_env(url))
 }
 
+/// Start a brain with the provider selected by the shell when needed.
+pub fn ensure_selected(url: &str, exe: &Path, wait: Duration, provider: Option<&str>, stream_pcm: bool) -> Result<Ensured, String> {
+    ensure_with_provider(url, exe, wait, owner::from_env(url), provider, stream_pcm)
+}
+
 /// [`ensure`] with the launcher's token for `url` (None: no launcher).
 pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<String>) -> Result<Ensured, String> {
+    ensure_with_provider(url, exe, wait, launcher, None, false)
+}
+
+fn ensure_with_provider(url: &str, exe: &Path, wait: Duration, launcher: Option<String>, provider: Option<&str>, stream_pcm: bool) -> Result<Ensured, String> {
     let unverified = || Ensured {
         started: None,
         url: url.to_string(),
@@ -237,15 +274,36 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
     let Some(python) = bundled_python(exe) else {
         return Ok(unverified());
     };
-    match owner::place(addr, &|a| owner::listener(a, PROBE_WAIT))? {
+    // A model selected in the shell must apply to the next run, even when
+    // another WinFall brain is already running a different model. Keep that
+    // process intact and start a client-owned local brain on an available port.
+    let selected_ollama = provider.is_some_and(|spec| spec.starts_with("ollama:"));
+    let selected_chatgpt = provider.is_some_and(is_chatgpt_plan);
+    let place = owner::place(addr, &|a| {
+        let listener = owner::listener(a, PROBE_WAIT);
+        if (selected_ollama || selected_chatgpt) && listener == owner::Listener::Freefall {
+            owner::Listener::Other
+        } else {
+            listener
+        }
+    })?;
+    match place {
         Place::Use(_) => Ok(unverified()),
         Place::Start { addr, moved } => {
             if let Some(note) = moved {
-                eprintln!("{note}");
+                if selected_ollama || selected_chatgpt {
+                    eprintln!("The selected provider will use a separate bundled brain on {addr}.");
+                } else {
+                    eprintln!("{note}");
+                }
             }
             eprintln!("Starting the bundled brain on {addr}. It stops when this run ends.");
             let token = owner::random_hex()?;
-            let started = StartedBrain::start(command(&python, addr, &token), addr, wait)?;
+            let mut cmd = command(&python, addr, &token);
+            if let Some(provider) = provider {
+                configure_selected(&mut cmd, provider, stream_pcm);
+            }
+            let started = StartedBrain::start(cmd, addr, wait)?;
             Ok(Ensured {
                 started: Some(started),
                 url: owner::url(addr),
@@ -308,6 +366,25 @@ mod tests {
         assert!(envs.contains(&("FREEFALL_EXIT_WITH_APP".as_ref(), Some("1".as_ref()))));
         let token = "a".repeat(64);
         assert!(envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), Some(token.as_ref()))));
+        assert!(envs.contains(&("OLLAMA_NO_CLOUD".as_ref(), Some("1".as_ref()))));
+    }
+
+    #[test]
+    fn selected_chatgpt_and_ollama_have_exclusive_launch_guards() {
+        for (provider, required, removed) in [
+            ("chatgpt:", "FREEFALL_REQUIRE_CHATGPT_PLAN", "FREEFALL_REQUIRE_LOCAL_OLLAMA"),
+            ("ollama:local", "FREEFALL_REQUIRE_LOCAL_OLLAMA", "FREEFALL_REQUIRE_CHATGPT_PLAN"),
+        ] {
+            let mut cmd = command(Path::new("python.exe"), free_addr(), &"a".repeat(64));
+            configure_selected(&mut cmd, provider, true);
+            let args: Vec<_> = cmd.get_args().map(|s| s.to_string_lossy()).collect();
+            assert!(args.ends_with(&["--provider".into(), provider.into(), "--decider".into(), "local".into(), "--stt".into(), "parakeet:v3".into()]));
+            let env = |key: &str| cmd.get_envs().find(|(name, _)| *name == key).map(|(_, value)| value);
+            assert_eq!(env(required).flatten().and_then(|v| v.to_str()), Some("1"));
+            assert_eq!(env(removed), Some(None));
+            assert_eq!(env("FREEFALL_STREAM_PCM").flatten().and_then(|v| v.to_str()), Some("1"));
+            assert_eq!(env("OLLAMA_NO_CLOUD").flatten().and_then(|v| v.to_str()), Some("1"));
+        }
     }
 
     #[test]

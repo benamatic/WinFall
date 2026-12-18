@@ -18,8 +18,10 @@ Specs:
 from __future__ import annotations
 
 import importlib
+import os
+from urllib.parse import urlsplit
 
-from ..config import Config, ConfigError, split_spec
+from ..config import Config, ConfigError, _is_loopback, split_spec
 from ..providers import instantiate
 from .base import Answer, Decider, Question
 
@@ -53,4 +55,13 @@ def get_decider(spec: str, config: Config | None = None) -> Decider:
         module = importlib.import_module(f"{__name__}.{mod_name}")
     except ModuleNotFoundError as exc:
         raise ConfigError(f"decider {kind!r} is not available in this build ({exc.name})") from exc
+    if (
+        kind == "local"
+        and os.environ.get("FREEFALL_REQUIRE_LOCAL_OLLAMA") == "1"
+        and split_spec(config.provider)[0] == "ollama"
+        and _is_loopback(urlsplit(config.base_url_unchecked("ollama")).hostname)
+    ):
+        from .local_completion import LocalCompletionDecider
+
+        return LocalCompletionDecider(config)
     return instantiate(module, "Decider", rest, config)

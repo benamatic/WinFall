@@ -217,6 +217,7 @@ mod tests {
             session: "s".into(),
             brain: "freefall/0.2".into(),
             provider: Some(provider.into()),
+            provider_local: None,
             decider: Some(decider.into()),
             stt: Some(stt.into()),
             voice_local: Some(voice_local),

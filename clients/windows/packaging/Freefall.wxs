@@ -5,7 +5,8 @@
   files and passes the three variables below.
   Per-machine install into Program Files; bin\ goes on PATH. A Start menu
   entry "Freefall" runs freefall.cmd, which starts the brain and asks for
-  tasks. The installer shows the license, progress, and a last page that says
+  tasks; "Freefall Shell" starts the WPF tray/popup shell. The installer shows
+  the license, progress, and a last page that says
   where Freefall went and how to start it. Apps and features lists it.
 
   Built on the public msi job, which also installs it, checks the Start menu
@@ -14,13 +15,13 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package
-      Name="Freefall"
-      Manufacturer="Freefall"
+      Name="WinFall"
+      Manufacturer="WinFall"
       Version="$(var.Version)"
       UpgradeCode="8CE23E8A-4ACA-422D-93C7-FC73103F1D20"
       Scope="perMachine"
       Compressed="yes">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Freefall is already installed." />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of WinFall is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- Apps and features: links. No Modify button (there is one feature):
@@ -30,10 +31,11 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/walidboulanouar/freefall/issues" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="Freefall" />
+      <Directory Id="INSTALLFOLDER" Name="WinFall" />
     </StandardDirectory>
 
-    <!-- Everything build-msi.ps1 staged: bin\, brain\, freefall.cmd, freefall-brain.cmd, LICENSE.txt. -->
+    <!-- Everything build-msi.ps1 staged: bin\ (client and WPF shell), brain\,
+         freefall.cmd, freefall-brain.cmd, LICENSE.txt. -->
     <ComponentGroup Id="Staged" Directory="INSTALLFOLDER">
       <Files Include="$(var.StageDir)\**" />
     </ComponentGroup>
@@ -42,22 +44,28 @@
       <Environment Id="FreefallPath" Name="PATH" Value="[INSTALLFOLDER]bin" Permanent="no" Part="last" Action="set" System="yes" />
     </Component>
 
-    <!-- The Start menu entry, for all users (ProgramMenuFolder is the common
-         Start menu in a per-machine install). cmd.exe runs the launcher, so
-         no new program ships for it. A shortcut's component needs a registry
-         key path under HKCU (ICE43), as in WiX's own Start menu example. -->
+    <!-- The Start menu entries, for all users (ProgramMenuFolder is the common
+         Start menu in a per-machine install). The existing Freefall entry
+         remains a cmd.exe launcher; the shell entry starts the packaged WPF
+         binary. A shortcut's component needs a registry key path under HKCU
+         (ICE43), as in WiX's own Start menu example. -->
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StartMenuEntry" Guid="3F6C1B7A-9D2E-4E51-A8C4-6B0F2D9E7C13">
         <Shortcut Id="FreefallStart"
-                  Name="Freefall"
-                  Description="Start the Freefall brain and give it tasks"
+                  Name="WinFall"
+                  Description="Start the WinFall brain and give it tasks"
                   Target="[INSTALLFOLDER]freefall.cmd"
                   WorkingDirectory="INSTALLFOLDER" />
-        <RegistryValue Root="HKCU" Key="Software\Freefall" Name="StartMenuEntry" Type="integer" Value="1" KeyPath="yes" />
+        <Shortcut Id="FreefallShellStart"
+                  Name="WinFall Shell"
+                  Description="Open the WinFall Windows shell"
+                  Target="[INSTALLFOLDER]bin\WinFall.WindowsShell.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\WinFall" Name="StartMenuEntry" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>
 
-    <Feature Id="Main" Title="Freefall" Level="1">
+    <Feature Id="Main" Title="WinFall" Level="1">
       <ComponentGroupRef Id="Staged" />
       <ComponentRef Id="PathEntry" />
       <ComponentRef Id="StartMenuEntry" />
@@ -68,7 +76,7 @@
     <ui:WixUI Id="WixUI_Minimal" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
     <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT"
-                 Value="Freefall is installed in [INSTALLFOLDER]. Start it from the Start menu: Freefall."
+                 Value="WinFall is installed in [INSTALLFOLDER]. Start it from the Start menu: WinFall."
                  After="CostFinalize"
                  Sequence="ui" />
   </Package>

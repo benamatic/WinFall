@@ -57,6 +57,10 @@ pub struct SessionCreate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_drive_consent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_rate_per_minute: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<Capture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmations: Option<bool>,

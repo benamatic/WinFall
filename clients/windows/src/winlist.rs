@@ -194,6 +194,226 @@ pub fn exe_matches(image_path: &str, name: &str) -> bool {
     !want.is_empty() && stem.eq_ignore_ascii_case(want)
 }
 
+/// The stable identity shared by application launch, private capture, UI
+/// Automation, background input, and diagnostics.  The resolver intentionally
+/// keeps this type independent of Win32 handles and registry/Start Menu
+/// readers; those layers can populate it from their own pure observations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationIdentity {
+    pub display_name: String,
+    pub executable: String,
+    pub process_id: u32,
+    pub window_handle: isize,
+    pub app_user_model_id: Option<String>,
+    pub launch_command: Option<String>,
+    /// A score from 0 to 100 supplied by the discovery source.  The resolver
+    /// never uses this to choose between different process instances.
+    pub confidence: u8,
+}
+
+/// A pure application observation used by [`resolve_application`].  `title`
+/// is diagnostic context and deliberately is not part of the returned
+/// identity; window titles can contain user data and are only shown on an
+/// error path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationCandidate {
+    pub display_name: String,
+    pub executable: String,
+    pub process_id: u32,
+    pub window_handle: isize,
+    pub app_user_model_id: Option<String>,
+    pub launch_command: Option<String>,
+    pub confidence: u8,
+    pub title: String,
+}
+
+impl ApplicationCandidate {
+    pub fn identity(&self) -> ApplicationIdentity {
+        ApplicationIdentity {
+            display_name: self.display_name.clone(),
+            executable: self.executable.clone(),
+            process_id: self.process_id,
+            window_handle: self.window_handle,
+            app_user_model_id: self.app_user_model_id.clone(),
+            launch_command: self.launch_command.clone(),
+            confidence: self.confidence,
+        }
+    }
+}
+
+fn candidate_key(candidate: &ApplicationCandidate) -> (u32, String, String) {
+    (
+        candidate.process_id,
+        candidate.executable.to_ascii_lowercase(),
+        candidate
+            .app_user_model_id
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase(),
+    )
+}
+
+fn candidate_matches(candidate: &ApplicationCandidate, name: &str) -> bool {
+    let display_name = candidate.display_name.trim();
+    let app_user_model_id = candidate.app_user_model_id.as_deref().unwrap_or_default();
+    (!display_name.is_empty() && display_name.eq_ignore_ascii_case(name.trim()))
+        || exe_matches(&candidate.executable, name)
+        || (!app_user_model_id.is_empty() && app_user_model_id.eq_ignore_ascii_case(name.trim()))
+}
+
+fn executable_file(executable: &str) -> &str {
+    executable.rsplit(['\\', '/']).next().unwrap_or(executable)
+}
+
+fn candidate_executable(candidate: &ApplicationCandidate) -> &str {
+    executable_file(&candidate.executable)
+}
+
+fn candidate_diagnostic(candidate: &ApplicationCandidate, reason: &str) -> String {
+    format!(
+        "  executable={:?} title={:?} reason={reason}",
+        candidate_executable(candidate),
+        candidate.title
+    )
+}
+
+/// Resolve a user-facing application name against already-discovered pure
+/// candidates.  Matching is case-insensitive and accepts display names,
+/// executable names, and Store AppUserModelIDs.  Candidates from one process
+/// are one identity even when that process owns several windows; candidates
+/// from different processes are never silently ranked or picked.
+pub fn resolve_application(candidates: &[ApplicationCandidate], name: &str) -> Result<ApplicationIdentity, String> {
+    if let Some(refused) = refusal(name) {
+        return Err(refused);
+    }
+
+    let mut matches: Vec<&ApplicationCandidate> = Vec::new();
+    for candidate in candidates {
+        // ApplicationFrameHost is a shared renderer for Store apps.  It is
+        // never an application identity, even if a caller supplied a friendly
+        // Store display name alongside the host executable.
+        if is_frame_host_image(&candidate.executable) {
+            continue;
+        }
+        if candidate_matches(candidate, name) {
+            matches.push(candidate);
+        }
+    }
+
+    // Several top-level windows can belong to one app instance.  Keep one
+    // deterministic representative, preferring confidence and then the
+    // smallest handle rather than input/z-order.
+    let mut unique: Vec<&ApplicationCandidate> = Vec::new();
+    for candidate in matches {
+        if let Some(index) = unique
+            .iter()
+            .position(|existing| candidate_key(existing) == candidate_key(candidate))
+        {
+            let existing = unique[index];
+            let replace = (candidate.confidence, std::cmp::Reverse(candidate.window_handle))
+                > (existing.confidence, std::cmp::Reverse(existing.window_handle));
+            if replace {
+                unique[index] = candidate;
+            }
+        } else {
+            unique.push(candidate);
+        }
+    }
+
+    if unique.len() == 1 {
+        return Ok(unique[0].identity());
+    }
+
+    if unique.len() > 1 {
+        let mut ordered = unique;
+        ordered.sort_by_key(|candidate| candidate_key(candidate));
+        let details = ordered
+            .iter()
+            .map(|candidate| candidate_diagnostic(candidate, "matches the requested name"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!(
+            "ambiguous application match for {name:?}; refusing to choose:\n{details}"
+        ));
+    }
+
+    let terminal_present = candidates
+        .iter()
+        .any(|candidate| !is_frame_host_image(&candidate.executable) && exe_matches(&candidate.executable, TERMINAL));
+    let mut reason = format!("no candidate matches {name:?}");
+    if terminal_present && !exe_matches(name, TERMINAL) {
+        reason.push_str(
+            "; Windows Terminal may contain the requested program in another tab, so private targeting is unsafe",
+        );
+    }
+    let details = if candidates.is_empty() {
+        "  executable=\"<none>\" title=\"<none>\" reason=no visible candidates".to_string()
+    } else {
+        candidates
+            .iter()
+            .map(|candidate| {
+                let candidate_reason = if is_frame_host_image(&candidate.executable) {
+                    "ApplicationFrameHost.exe is a shared Store frame host, not the Store app identity"
+                } else if exe_matches(&candidate.executable, TERMINAL) {
+                    "Windows Terminal can contain other programs in its tabs"
+                } else {
+                    "does not match the requested application"
+                };
+                candidate_diagnostic(candidate, candidate_reason)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Err(format!("no application match for {name:?}: {reason}\n{details}"))
+}
+
+/// Convert raw visible windows into pure resolver candidates.  A Store frame
+/// is attributed to its CoreWindow process by [`owner`], so the resulting
+/// identity contains the Store app executable rather than
+/// `ApplicationFrameHost.exe`.  The callbacks are the only platform boundary.
+pub fn application_candidates(
+    raws: &[RawWindow],
+    start_time: &dyn Fn(u32) -> Option<u64>,
+    image: &dyn Fn(u32) -> Option<String>,
+    title: &dyn Fn(isize) -> String,
+) -> Vec<ApplicationCandidate> {
+    raws.iter()
+        .filter(|window| window.on_screen())
+        .filter_map(|window| {
+            let (process_id, _) = owner(window);
+            start_time(process_id)?;
+            let executable = image(process_id)?;
+            let file = executable_file(&executable);
+            let display_name = file
+                .strip_suffix(".exe")
+                .or_else(|| file.strip_suffix(".EXE"))
+                .unwrap_or(file)
+                .to_string();
+            Some(ApplicationCandidate {
+                display_name,
+                executable,
+                process_id,
+                window_handle: window.hwnd,
+                app_user_model_id: None,
+                launch_command: None,
+                confidence: if owner(window).0 != window.pid { 100 } else { 90 },
+                title: title(window.hwnd),
+            })
+        })
+        .collect()
+}
+
+/// Resolve directly from pure raw window/process observations.
+pub fn resolve_application_in(
+    raws: &[RawWindow],
+    name: &str,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+    image: &dyn Fn(u32) -> Option<String>,
+    title: &dyn Fn(isize) -> String,
+) -> Result<ApplicationIdentity, String> {
+    resolve_application(&application_candidates(raws, start_time, image, title), name)
+}
+
 /// Pick the app instance for `--private NAME`: the process of the topmost
 /// visible window whose executable matches. `image` answers the image path
 /// of a pid (QueryFullProcessImageNameW).
@@ -205,33 +425,67 @@ pub fn find_target(
     if let Some(refused) = refusal(name) {
         return Err(refused);
     }
-    windows
+    let matches: Vec<(isize, TargetBinding, String)> = windows
         .iter()
         .filter(|(_, w)| w.on_screen)
-        .find(|(_, w)| image(w.owner.pid).is_some_and(|p| exe_matches(&p, name)))
-        .map(|(_, w)| w.owner)
-        .ok_or_else(|| {
-            let missing = format!("no visible window of an app named {name:?}; start it first");
-            // Windows Terminal draws cmd, PowerShell and every other console
-            // program it hosts, so those have no window of their own and
-            // `--private cmd` finds nothing (public #919). Binding Windows
-            // Terminal instead would share every Terminal window and every
-            // tab, other programs' included, so Private mode never does that
-            // and the hint does not suggest it.
-            let terminal = windows
-                .iter()
-                .any(|(_, w)| w.on_screen && image(w.owner.pid).is_some_and(|p| exe_matches(&p, TERMINAL)));
-            if terminal && !exe_matches(name, TERMINAL) {
-                let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
-                format!(
-                    "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
-                     Terminal shows it inside a window whose tabs can hold other programs. Start it in \
-                     a console window of its own (conhost.exe {stem}) and try again"
-                )
-            } else {
-                missing
-            }
+        .filter_map(|(hwnd, w)| {
+            let executable = image(w.owner.pid)?;
+            exe_matches(&executable, name).then_some((*hwnd, w.owner, executable))
         })
+        .collect();
+    let mut bindings: Vec<TargetBinding> = Vec::new();
+    for (_, binding, _) in &matches {
+        if !bindings.contains(binding) {
+            bindings.push(*binding);
+        }
+    }
+    if bindings.len() == 1 {
+        return Ok(bindings[0]);
+    }
+    if bindings.len() > 1 {
+        let mut details: Vec<(isize, TargetBinding, String)> = Vec::new();
+        for detail in matches {
+            if !details.iter().any(|(_, binding, _)| *binding == detail.1) {
+                details.push(detail);
+            }
+        }
+        details.sort_by_key(|(hwnd, binding, _)| (binding.pid, binding.start_time, *hwnd));
+        let lines = details
+            .iter()
+            .map(|(_, binding, executable)| {
+                format!(
+                    "  executable={:?} title=\"<unknown>\" reason=matches the requested name (pid {}, start {})",
+                    executable_file(executable),
+                    binding.pid,
+                    binding.start_time
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!(
+            "ambiguous application match for {name:?}; refusing to choose:\n{lines}"
+        ));
+    }
+
+    let missing = format!("no visible window of an app named {name:?}; start it first");
+    // Windows Terminal draws cmd, PowerShell and every other console program
+    // it hosts, so those have no window of their own and `--private cmd` finds
+    // nothing (public #919). Binding Windows Terminal instead would share
+    // every Terminal window and every tab, other programs' included, so
+    // Private mode never does that and the hint does not suggest it.
+    let terminal = windows
+        .iter()
+        .any(|(_, w)| w.on_screen && image(w.owner.pid).is_some_and(|p| exe_matches(&p, TERMINAL)));
+    if terminal && !exe_matches(name, TERMINAL) {
+        let stem = name.rsplit(['\\', '/']).next().unwrap_or(name);
+        Err(format!(
+            "{missing}. If it runs in Windows Terminal, Private mode cannot share it: Windows \
+             Terminal shows it inside a window whose tabs can hold other programs. Start it in \
+             a console window of its own (conhost.exe {stem}) and try again"
+        ))
+    } else {
+        Err(missing)
+    }
 }
 
 /// The executable that hosts console programs on Windows 11 (public #919).
@@ -745,6 +999,149 @@ mod tests {
         };
         assert_eq!(find_target(&list, "powershell", &image).unwrap(), shell);
         assert_eq!(find_target(&list, "PowerShell.exe", &image).unwrap(), shell);
+    }
+}
+
+#[cfg(test)]
+mod application_tests {
+    use super::*;
+
+    fn candidate(
+        display_name: &str,
+        executable: &str,
+        process_id: u32,
+        window_handle: isize,
+        title: &str,
+    ) -> ApplicationCandidate {
+        ApplicationCandidate {
+            display_name: display_name.to_string(),
+            executable: executable.to_string(),
+            process_id,
+            window_handle,
+            app_user_model_id: None,
+            launch_command: None,
+            confidence: 90,
+            title: title.to_string(),
+        }
+    }
+
+    #[test]
+    fn resolves_a_win32_identity_by_executable_alias() {
+        let mut notepad = candidate(
+            "Notepad",
+            r"C:\Windows\System32\notepad.exe",
+            42,
+            100,
+            "notes.txt - Notepad",
+        );
+        notepad.launch_command = Some("notepad.exe".to_string());
+        let identity = resolve_application(&[notepad], "notepad").unwrap();
+        assert_eq!(identity.display_name, "Notepad");
+        assert_eq!(identity.executable, r"C:\Windows\System32\notepad.exe");
+        assert_eq!(identity.process_id, 42);
+        assert_eq!(identity.window_handle, 100);
+        assert_eq!(identity.launch_command.as_deref(), Some("notepad.exe"));
+    }
+
+    #[test]
+    fn resolves_store_app_from_its_hosted_process_not_the_frame_host() {
+        let mut store = candidate(
+            "Calculator",
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_1\CalculatorApp.exe",
+            42,
+            11,
+            "Calculator",
+        );
+        store.app_user_model_id = Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into());
+        store.launch_command = Some("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into());
+        let store_executable = store.executable.clone();
+        let frame_host = candidate(
+            "Calculator",
+            r"C:\Windows\System32\ApplicationFrameHost.exe",
+            500,
+            1,
+            "Calculator",
+        );
+
+        let identity = resolve_application(&[frame_host, store], "Calculator").unwrap();
+        assert_eq!(identity.process_id, 42);
+        assert_eq!(identity.window_handle, 11);
+        assert!(!is_frame_host_image(&identity.executable));
+        assert_eq!(
+            identity.app_user_model_id.as_deref(),
+            Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+        );
+
+        let frame = RawWindow {
+            hwnd: 1,
+            pid: 500,
+            visible: true,
+            bounds: [0, 0, 400, 300],
+            class: FRAME_HOST_CLASS.into(),
+            hosted: vec![(CORE_WINDOW_CLASS.into(), 42, 11)],
+            frame_host: true,
+            ..Default::default()
+        };
+        let observed = application_candidates(
+            &[frame],
+            &|pid| Some(pid as u64),
+            &|pid| match pid {
+                42 => Some(store_executable.clone()),
+                500 => Some(r"C:\Windows\System32\ApplicationFrameHost.exe".into()),
+                _ => None,
+            },
+            &|_| "Calculator".into(),
+        );
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].process_id, 42);
+        assert_eq!(observed[0].window_handle, 1);
+        assert!(!is_frame_host_image(&observed[0].executable));
+    }
+
+    #[test]
+    fn rejects_ambiguous_processes_with_executable_title_and_reason() {
+        let one = candidate(
+            "Notepad",
+            r"C:\Windows\System32\notepad.exe",
+            42,
+            100,
+            "first.txt - Notepad",
+        );
+        let two = candidate(
+            "Notepad",
+            r"C:\Windows\System32\notepad.exe",
+            43,
+            101,
+            "second.txt - Notepad",
+        );
+        let error = resolve_application(&[one, two], "notepad").unwrap_err();
+        assert!(error.contains("ambiguous application match"), "{error}");
+        assert!(error.contains("executable=\"notepad.exe\""), "{error}");
+        assert!(error.contains("title=\"first.txt - Notepad\""), "{error}");
+        assert!(error.contains("title=\"second.txt - Notepad\""), "{error}");
+        assert!(error.contains("reason=matches the requested name"), "{error}");
+    }
+
+    #[test]
+    fn refuses_windows_terminal_and_explains_the_unsafe_tab_boundary() {
+        let terminal = candidate(
+            "Windows Terminal",
+            r"C:\Program Files\WindowsApps\Terminal\WindowsTerminal.exe",
+            7,
+            70,
+            "PowerShell",
+        );
+        let error = resolve_application(std::slice::from_ref(&terminal), "WindowsTerminal").unwrap_err();
+        assert!(error.contains("cannot share Windows Terminal"), "{error}");
+
+        let error = resolve_application(&[terminal], "powershell").unwrap_err();
+        assert!(error.contains("Windows Terminal"), "{error}");
+        assert!(error.contains("executable=\"WindowsTerminal.exe\""), "{error}");
+        assert!(error.contains("title=\"PowerShell\""), "{error}");
+        assert!(
+            error.contains("reason=Windows Terminal can contain other programs"),
+            "{error}"
+        );
     }
 }
 

@@ -193,24 +193,34 @@ def problems(tables: dict[str, Table]) -> list[str]:
     out = []
     paths = install_paths(tables)
     shipped = {p.lower(): key for key, p in paths.items()}
-    for want in REQUIRED_FILES:
+    props = {p["Property"]: p["Value"] for p in tables.get("Property", [])}
+    is_winfall = props.get("ProductName") == "WinFall"
+    required_files = REQUIRED_FILES + ("bin\\WinFall.WindowsShell.exe",) if is_winfall else REQUIRED_FILES
+    version_parts = props.get("ProductVersion", "").split(".")
+    if is_winfall and all(part.isdigit() for part in version_parts) and tuple(map(int, version_parts)) >= (0, 3, 13):
+        required_files += ("bin\\winfall-mcp.cmd",)
+    for want in required_files:
         if want.lower() not in shipped:
             out.append(f"File table: no {want} in the install folder")
 
     if "Shortcut" not in tables:
         out.append("no Shortcut table: no Start menu entry")
     else:
-        launcher = shipped.get("freefall.cmd")
-        targets = {"[installfolder]freefall.cmd"} | ({f"[#{launcher}]".lower()} if launcher else set())
-        entry = [
-            s
-            for s in tables["Shortcut"]
-            if s.get("Directory_") == "ProgramMenuFolder"
-            and _long(s.get("Name", "")) == "Freefall"
-            and s.get("Target", "").lower() in targets
-        ]
-        if not entry:
-            out.append("Shortcut table: no Start menu entry Freefall running freefall.cmd")
+        shortcuts = [("WinFall" if is_winfall else "Freefall", "freefall.cmd")]
+        if is_winfall:
+            shortcuts.append(("WinFall Shell", "bin\\WinFall.WindowsShell.exe"))
+        for name, executable in shortcuts:
+            launcher = shipped.get(executable.lower())
+            targets = {f"[installfolder]{executable}".lower()}
+            if launcher:
+                targets.add(f"[#{launcher}]".lower())
+            if not any(
+                s.get("Directory_") == "ProgramMenuFolder"
+                and _long(s.get("Name", "")) == name
+                and s.get("Target", "").lower() in targets
+                for s in tables["Shortcut"]
+            ):
+                out.append(f"Shortcut table: no Start menu entry {name} running {executable}")
 
     if not any(
         re.fullmatch(r"[=+!*-]*PATH", e.get("Name", ""), re.IGNORECASE) and "[INSTALLFOLDER]bin" in e.get("Value", "")
@@ -231,7 +241,6 @@ def problems(tables: dict[str, Table]) -> list[str]:
     ):
         out.append("the last page does not say where Freefall went (WIXUI_EXITDIALOGOPTIONALTEXT)")
 
-    props = {p["Property"]: p["Value"] for p in tables.get("Property", [])}
     if props.get("UpgradeCode", "").upper() != UPGRADE_CODE:
         out.append(f"UpgradeCode is {props.get('UpgradeCode')!r}, expected {UPGRADE_CODE}: it would not upgrade 0.2.0")
     return out

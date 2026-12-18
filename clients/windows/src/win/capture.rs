@@ -36,6 +36,7 @@ use windows::core::{BOOL, Interface};
 
 use super::jpeg::Jpeg;
 use super::probe;
+use super::secure::{PasswordMask, Snapshot};
 use crate::frame::{self, Bgra, Layer};
 use crate::winlist;
 
@@ -161,8 +162,14 @@ impl Stream {
                 Duration::ZERO
             };
         loop {
+            if crate::persistent::shell_interrupt_pending() {
+                return Err("frame held: shell stop pending".into());
+            }
             let mut newest = None;
-            while let Ok(f) = self.pool.TryGetNextFrame() {
+            // The pool has two buffers. Bound draining even when a busy
+            // source continually produces new frames, so input is serviced.
+            for _ in 0..4 {
+                let Ok(f) = self.pool.TryGetNextFrame() else { break; };
                 if let Some(old) = newest.replace(f) {
                     let _ = old.Close();
                 }
@@ -170,10 +177,11 @@ impl Stream {
             if let Some(f) = newest {
                 let content = f.ContentSize().map_err(err("content size"))?;
                 if !frame::has_pixels(content.Width, content.Height) {
-                    // A minimized or mid-resize window sends an empty frame:
-                    // skip it (Recreate would fail with E_INVALIDARG) and keep
-                    // the last frame, as for an unchanged screen.
+                    // An empty frame may signal minimization or a resize.
+                    // Do not treat it like an unchanged valid window.
                     let _ = f.Close();
+                    self.last = None;
+                    return Err("frame held: captured window has no pixels".into());
                 } else {
                     let surface = f.Surface().map_err(err("surface"))?;
                     let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
@@ -249,14 +257,32 @@ pub struct WinCapture {
     d3d: D3d,
     jpeg: Jpeg,
     monitors: Vec<Monitor>,
+    // Desktop Drive shares only the monitor topology disclosed at session
+    // start. Adding/removing/moving displays requires a new consented session.
+    approved_desktop: Option<Vec<Monitor>>,
     /// Open streams: monitors keyed by -(display id), windows by HWND.
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    password_mask: PasswordMask,
+    last_mask: Option<Snapshot>,
+    max_edge: u32,
 }
 
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
+        Self::with_max_edge(target, frame::MAX_EDGE)
+    }
+
+    pub fn with_max_edge(target: Option<TargetBinding>, max_edge: u32) -> Result<WinCapture, String> {
+        Self::build(target, max_edge, false)
+    }
+
+    pub fn desktop_drive(max_edge: u32) -> Result<WinCapture, String> {
+        Self::build(None, max_edge, true)
+    }
+
+    fn build(target: Option<TargetBinding>, max_edge: u32, desktop: bool) -> Result<WinCapture, String> {
         let mut session = 0u32;
         // SAFETY: a plain out-parameter call on this process's own id.
         let session = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
@@ -271,12 +297,21 @@ impl WinCapture {
         if monitors.is_empty() {
             return Err("capture: no monitor".into());
         }
+        let approved_desktop = if desktop {
+            frame::desktop_bounds(&monitors.iter().map(|m| m.rect).collect::<Vec<_>>())
+                .ok_or("capture: virtual desktop exceeds safe bounds")?;
+            Some(monitors.clone())
+        } else { None };
         Ok(WinCapture {
             d3d: D3d::new()?,
             jpeg: Jpeg::new()?,
             monitors,
+            approved_desktop,
             streams: HashMap::new(),
             target,
+            password_mask: PasswordMask::new()?,
+            last_mask: None,
+            max_edge,
         })
     }
 
@@ -292,6 +327,10 @@ impl WinCapture {
     fn refresh_layout(&mut self) {
         let fresh = monitors();
         if fresh.is_empty() {
+            if self.approved_desktop.is_some() {
+                self.monitors.clear();
+                self.invalidate_masked_streams();
+            }
             return;
         }
         let old_pairs: Vec<(isize, [i32; 4])> = self.monitors.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
@@ -300,6 +339,12 @@ impl WinCapture {
             self.streams.remove(&key);
         }
         self.monitors = fresh;
+    }
+
+    fn desktop_region(&self) -> Option<[f64; 4]> {
+        let approved = self.approved_desktop.as_ref()?;
+        if approved != &self.monitors { return None; }
+        frame::desktop_bounds(&approved.iter().map(|monitor| monitor.rect).collect::<Vec<_>>())
     }
 
     fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
@@ -332,7 +377,7 @@ impl WinCapture {
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
-        let img = frame::fit(img, frame::MAX_EDGE);
+        let img = frame::fit(img, self.max_edge);
         Ok(Frame {
             jpeg: self.jpeg.encode(&img)?,
             width: img.width,
@@ -356,6 +401,10 @@ impl Capture for WinCapture {
     }
 
     fn displays(&self) -> Vec<DisplayInfo> {
+        if self.approved_desktop.is_some() {
+            return self.desktop_region().map(|region| vec![DisplayInfo { id: 1, width_pt: region[2], height_pt: region[3],
+                scale: 1.0, origin: [region[0], region[1]] }]).unwrap_or_default();
+        }
         // Per-monitor DPI aware: points are physical pixels on Windows.
         self.monitors
             .iter()
@@ -371,6 +420,9 @@ impl Capture for WinCapture {
     }
 
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+        if self.approved_desktop.is_some() {
+            return if display == 1 { self.desktop_region() } else { None };
+        }
         // Layout is refreshed by the session (refresh()) before this read
         // each capture cycle; never the startup layout (#748).
         let m = self.monitors.get(display.checked_sub(1)? as usize)?;
@@ -386,12 +438,112 @@ impl Capture for WinCapture {
         probe::windows().into_iter().map(|(_, w)| w).collect()
     }
 
+    fn desktop_drive_point_allowed(&self, x: f64, y: f64) -> bool {
+        if self.desktop_region().is_none() { return false; }
+        self.last_mask.as_ref().is_some_and(|snapshot| !snapshot.rects().iter().any(|r|
+            x >= r[0] - 4.0 && x < r[0] + r[2] + 4.0 && y >= r[1] - 4.0 && y < r[1] + r[3] + 4.0))
+    }
+
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        let target = if plan.keep.is_some() { self.target } else { None };
+        if plan.keep.is_some() && target.is_none() {
+            return Err("capture: Private mode without a bound target".into());
+        }
+        let before = match self.password_mask.scan(target, plan.region) {
+            Ok(mask) => mask,
+            Err(error) => {
+                self.invalidate_masked_streams();
+                return Err(error);
+            }
+        };
+        if self.last_mask.as_ref() != Some(&before) {
+            // WGC keeps the last raw frame when the window is unchanged. A
+            // changed window/field mask must never reuse a frame from the
+            // old privacy geometry; reopen the stream before capture.
+            self.invalidate_masked_streams();
+        }
+        let (mut image, owner) = match self.grab_raw(display, plan) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.invalidate_masked_streams();
+                if matches!(error.as_str(),
+                    "capture: Windows.Graphics.Capture sent no frame" |
+                    "capture: a window changed owner" |
+                    "capture: no window of the target app on screen") {
+                    return Err(format!("frame held: {error}"));
+                }
+                return Err(error);
+            }
+        };
+        let after = self.password_mask.scan(target, plan.region);
+        let mask = match after {
+            Ok(mask) if mask == before => mask,
+            Ok(_) => {
+                self.invalidate_masked_streams();
+                return Err("frame held: password fields or window bounds changed during capture".into());
+            }
+            Err(error) => {
+                self.invalidate_masked_streams();
+                return Err(error);
+            }
+        };
+        if self.approved_desktop.is_some() {
+            self.refresh_layout();
+            if self.desktop_region() != Some(plan.region) {
+                self.invalidate_masked_streams();
+                return Err("frame held: desktop monitor topology changed".into());
+            }
+        }
+        let origin = [plan.region[0], plan.region[1]];
+        if let Err(error) = frame::redact_passwords(&mut image, origin, &mask.rects()) {
+            self.invalidate_masked_streams();
+            return Err(error);
+        }
+        if crate::persistent::shell_interrupt_pending() {
+            self.invalidate_masked_streams();
+            return Err("frame held: shell stop pending".into());
+        }
+        self.last_mask = Some(mask);
+        self.encode(image, owner)
+    }
+}
+
+impl WinCapture {
+    fn invalidate_masked_streams(&mut self) {
+        self.last_mask = None;
+        self.streams.clear();
+    }
+
+    fn grab_raw(&mut self, display: u32, plan: &CapturePlan) -> Result<(Bgra, Option<TargetBinding>), String> {
         let Some(keep) = &plan.keep else {
+            if self.approved_desktop.is_some() {
+                if self.desktop_region() != Some(plan.region) {
+                    return Err("frame held: desktop monitor topology changed".into());
+                }
+                let monitors = self.monitors.clone();
+                let mut images = Vec::with_capacity(monitors.len());
+                for (index, monitor) in monitors.iter().enumerate() {
+                    let (image, rect) = self.monitor_stream(index as u32 + 1)?;
+                    if rect != monitor.rect || image.width != (rect[2] - rect[0]) as u32 || image.height != (rect[3] - rect[1]) as u32 {
+                        return Err("frame held: monitor frame geometry changed".into());
+                    }
+                    images.push(image.clone());
+                }
+                self.refresh_layout();
+                if self.monitors != monitors || self.desktop_region() != Some(plan.region) {
+                    return Err("frame held: desktop monitor topology changed".into());
+                }
+                let layers: Vec<Layer> = monitors.iter().zip(&images).map(|(monitor, image)| {
+                    let [left, top, right, bottom] = monitor.rect;
+                    Layer { image, origin: [f64::from(left), f64::from(top)],
+                        keep: [f64::from(left), f64::from(top), f64::from(right - left), f64::from(bottom - top)] }
+                }).collect();
+                return Ok((frame::composite(plan.region, &layers), None));
+            }
             // Full screen: the monitor, cropped to the plan's region.
             let (img, rect) = self.monitor_stream(display)?;
             let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            return self.encode(img, None);
+            return Ok((img, None));
         };
         // Private mode: only the bound instance's own windows, each from its
         // own capture item. Anything missing fails closed.
@@ -442,6 +594,6 @@ impl Capture for WinCapture {
             })
             .collect();
         let img = frame::composite(plan.region, &layers);
-        self.encode(img, Some(target))
+        Ok((img, Some(target)))
     }
 }

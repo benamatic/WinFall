@@ -27,6 +27,8 @@ pub trait Capture {
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
     /// Top-level windows with their owning process (for Private mode).
     fn windows(&self) -> Vec<WindowInfo>;
+    /// Local password mask check for a point in a Desktop Drive frame.
+    fn desktop_drive_point_allowed(&self, _x: f64, _y: f64) -> bool { true }
     /// Capture what `plan` allows: its region, masked to `plan.keep` when set.
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
@@ -40,7 +42,30 @@ pub enum AxAction {
     Insert(String),
 }
 
+/// Optional platform-native Background text interaction, with selection
+/// state scoped to the immediately following text command.
+pub enum BackgroundText<'a> {
+    SelectAll,
+    Type(&'a str),
+    ElementType,
+    Undo,
+    Clear,
+}
+
 pub trait Accessibility {
+    /// A supported operation is claimed even if it fails, preventing a
+    /// failed selection or replacement from falling back to posted keys.
+    fn background_text(
+        &mut self,
+        _target: TargetBinding,
+        _operation: BackgroundText<'_>,
+    ) -> Option<Result<&'static str, String>> {
+        None
+    }
+
+    /// Forget any local reversible edit on a stop or invalidated capture.
+    fn forget_background_undo(&mut self) {}
+
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
@@ -53,6 +78,21 @@ pub trait Accessibility {
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
+    /// Resolve the eligible visible app at a screen point, for a consented
+    /// screen-wide Background session. Implementations must fail closed.
+    fn background_target_at(&mut self, _x: f64, _y: f64) -> Result<TargetBinding, String> {
+        Err("no_target_app".into())
+    }
+    /// Revalidate this process and its eligible visible windows before keys.
+    fn background_target_valid(&mut self, _target: TargetBinding) -> bool { false }
+    /// Live eligible point/foreground owner in the explicitly consented Desktop Drive scope.
+    fn desktop_drive_target_at(&mut self, _x: f64, _y: f64) -> Result<TargetBinding,String> { Err("desktop target unavailable".into()) }
+    fn desktop_drive_foreground(&mut self) -> Result<TargetBinding,String> { Err("desktop foreground unavailable".into()) }
+    /// Resolve/open one explicitly named app without taking focus in Background.
+    /// Private mode may only return the already-bound process.
+    fn open_app(&mut self, _name: &str, _mode: Mode, _private: Option<TargetBinding>) -> Result<TargetBinding, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
+    }
     /// Post events. Background mode delivers to `target` only (no pointer
     /// takeover); drive mode posts system input. Returns `observed.via`.
     fn post(

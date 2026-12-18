@@ -94,6 +94,40 @@ def test_a_complete_package_passes():
     assert paths["fPy"] == "brain\\python\\python.exe" and paths["fLaunch"] == "freefall.cmd"
 
 
+def test_winfall_requires_shell_payload_and_both_shortcuts():
+    t = good()
+    t["Property"].append({"Property": "ProductName", "Value": "WinFall"})
+    t["Shortcut"][0]["Name"] = "WinFall"
+    t["Component"].append({"Component": "cShell", "Directory_": BIN})
+    t["File"].append({"File": "fShell", "Component_": "cShell", "FileName": "WinFall.WindowsShell.exe"})
+    t["Shortcut"].append(
+        {
+            "Shortcut": "Shell",
+            "Directory_": "ProgramMenuFolder",
+            "Name": "WinFall Shell",
+            "Target": "[#fShell]",
+        }
+    )
+    assert check_msi.problems(t) == []
+    t["File"].pop()
+    t["Shortcut"].pop()
+    found = check_msi.problems(t)
+    assert any("WinFall.WindowsShell.exe" in p for p in found)
+    assert any("no Start menu entry WinFall Shell" in p for p in found)
+
+
+def test_current_winfall_requires_mcp_launcher_on_path_payload():
+    t = good()
+    t["Property"].extend([
+        {"Property": "ProductName", "Value": "WinFall"},
+        {"Property": "ProductVersion", "Value": "0.3.13"},
+    ])
+    assert any("bin\\winfall-mcp.cmd" in problem for problem in check_msi.problems(t))
+    t["Component"].append({"Component": "cMcp", "Directory_": BIN})
+    t["File"].append({"File": "fMcp", "Component_": "cMcp", "FileName": "winfall-mcp.cmd"})
+    assert not any("bin\\winfall-mcp.cmd" in problem for problem in check_msi.problems(t))
+
+
 def test_the_v020_package_fails_on_every_missing_piece():
     found = "\n".join(check_msi.problems(v020()))
     for needle in (

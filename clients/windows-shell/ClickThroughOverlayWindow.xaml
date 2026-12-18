@@ -1,0 +1,72 @@
+<Window x:Class="WinFall.WindowsShell.ClickThroughOverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        IsHitTestVisible="False"
+        Topmost="True"
+        ResizeMode="NoResize">
+    <Grid Background="Transparent">
+        <Canvas x:Name="TargetCanvas" IsHitTestVisible="False">
+            <Rectangle x:Name="TargetHighlight"
+                       Stroke="#72D6FF"
+                       StrokeThickness="3"
+                       Fill="#3072B7FF"
+                       Visibility="Collapsed" />
+            <Ellipse x:Name="TargetCircle"
+                     Stroke="#FFCF5C"
+                     StrokeThickness="3"
+                     Visibility="Collapsed" />
+            <Line x:Name="TargetArrow"
+                  Stroke="#FFCF5C"
+                  StrokeThickness="3"
+                  Visibility="Collapsed" />
+            <Polygon x:Name="TargetArrowHead"
+                     Fill="#FFCF5C"
+                     Visibility="Collapsed" />
+            <Border x:Name="TargetLabelBorder"
+                    Background="#E817202D"
+                    BorderBrush="#FFCF5C"
+                    BorderThickness="1"
+                    Padding="8,4"
+                    Visibility="Collapsed">
+                <TextBlock x:Name="TargetLabel"
+                           Foreground="#F5F7FB"
+                           FontWeight="SemiBold" />
+            </Border>
+        </Canvas>
+        <Canvas x:Name="GuideCanvas" IsHitTestVisible="False" />
+        <Border x:Name="StateCard"
+                Width="430"
+                Padding="20"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Bottom"
+                Margin="0,0,0,48"
+                Background="#E817202D"
+                BorderBrush="#4F8CFF"
+                BorderThickness="1"
+                CornerRadius="12"
+                Visibility="Collapsed">
+            <StackPanel>
+                <TextBlock x:Name="OverlayStateText"
+                           FontSize="20"
+                           FontWeight="SemiBold"
+                           Foreground="#F5F7FB" />
+                <TextBlock x:Name="OverlayDetailText" Foreground="#C5CDDA"
+                           TextWrapping="Wrap" />
+                <TextBlock x:Name="SafetyTargetText"
+                           Margin="0,8,0,0"
+                           Foreground="#C5CDDA"
+                           TextWrapping="Wrap" />
+                <TextBlock x:Name="ReplyText"
+                           Margin="0,8,0,0"
+                           Foreground="#F5F7FB"
+                           TextWrapping="Wrap"
+                           Visibility="Collapsed" />
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

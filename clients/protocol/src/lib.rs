@@ -190,6 +190,10 @@ pub struct SessionCreate {
     pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_drive_consent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_rate_per_minute: Option<u16>,
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
@@ -333,6 +337,9 @@ pub struct SessionCreated {
     pub brain: String,
     #[serde(default)]
     pub provider: Option<String>,
+    /// Whether the planner's configured endpoint stays on this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_local: Option<bool>,
     #[serde(default)]
     pub decider: Option<String>,
     /// The brain's speech-to-text spec. Absent from older brains.
@@ -428,6 +435,8 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
@@ -441,6 +450,9 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    SafetyStarted(brain::SafetyEvent),
+    SafetyFinished(brain::SafetyEvent),
+    Ink(brain::InkDraw),
     Other(String),
 }
 
@@ -469,6 +481,9 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::SAFETY_STARTED => BrainEvent::SafetyStarted(data(&env)?),
+            ev::SAFETY_FINISHED => BrainEvent::SafetyFinished(data(&env)?),
+            ev::INK_DRAW => BrainEvent::Ink(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })

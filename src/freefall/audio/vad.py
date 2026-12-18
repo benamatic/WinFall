@@ -116,6 +116,11 @@ class EnergyVAD:
         """The open utterance so far (pre-roll included), or b"" between utterances."""
         return bytes(self._buf) if self._active else b""
 
+    @property
+    def utterance_samples(self) -> int:
+        """Length of the growing recording without copying its audio."""
+        return len(self._buf) // 2 if self._active else 0
+
     def _steady(self, db: float, voiced: bool, samples: int) -> None:
         """Track the run of quiet, steady sound (see the module doc). Silence
         neither extends nor breaks it: the hangover handles silence."""

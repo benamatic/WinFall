@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import array
 import asyncio
+import base64
+import json
 import os
 import wave
 from pathlib import Path
@@ -95,7 +97,54 @@ async def wav_chunks(
         yield pcm[i : i + step], rate
 
 
-async def mic_chunks(rate: int = 16000, chunk_ms: int = CHUNK_MS) -> AsyncIterator[tuple[bytes, int]]:
+def _input_identity(host: str, name: str) -> str:
+    value = json.dumps([host, name], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return "pa:" + base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
+
+
+def input_devices(sd=None) -> list[dict]:
+    """Enumerate the exact PortAudio inputs used by the worker, without recording."""
+    if sd is None:
+        import sounddevice as sd
+    devices = sd.query_devices()
+    hosts = sd.query_hostapis()
+    default = sd.default.device[0]
+    candidates = []
+    for index, device in enumerate(devices):
+        if device["max_input_channels"] < 1:
+            continue
+        host = str(hosts[device["hostapi"]]["name"])
+        name = str(device["name"])
+        candidates.append((index, _input_identity(host, name), f"{name} ({host})"))
+    counts = {}
+    for _, identity, _ in candidates:
+        counts[identity] = counts.get(identity, 0) + 1
+    default_name = next((name for index, _, name in candidates if index == default), None)
+    return [{"id": "default", "name": "System default" + (f" — {default_name}" if default_name else "")}] + [
+        {"id": identity, "name": name} for _, identity, name in candidates if counts[identity] == 1
+    ]
+
+
+def resolve_input_device(identity: str | None, sd=None) -> int | None:
+    """Resolve a saved host+name strictly; never substitute a different input."""
+    if identity in (None, "default"):
+        return None
+    if sd is None:
+        import sounddevice as sd
+    devices = sd.query_devices()
+    hosts = sd.query_hostapis()
+    matches = [
+        index for index, device in enumerate(devices)
+        if device["max_input_channels"] > 0
+        and _input_identity(str(hosts[device["hostapi"]]["name"]), str(device["name"])) == identity
+    ]
+    if len(matches) != 1:
+        raise RuntimeError("The selected microphone is unavailable or ambiguous. Choose another input explicitly.")
+    return matches[0]
+
+
+async def mic_chunks(rate: int = 16000, chunk_ms: int = CHUNK_MS,
+                     device_id: str | None = None) -> AsyncIterator[tuple[bytes, int]]:
     """Live microphone via sounddevice (pip install 'freefall[voice]')."""
     try:
         import sounddevice as sd
@@ -107,7 +156,15 @@ async def mic_chunks(rate: int = 16000, chunk_ms: int = CHUNK_MS) -> AsyncIterat
     def cb(indata, frames, t, status):  # pragma: no cover - needs hardware
         loop.call_soon_threadsafe(q.put_nowait, bytes(indata))
 
-    blocksize = rate * chunk_ms // 1000
-    with sd.RawInputStream(samplerate=rate, channels=1, dtype="int16", blocksize=blocksize, callback=cb):
+    device = resolve_input_device(device_id, sd)
+    stream_rate = rate
+    try:
+        sd.check_input_settings(device=device, samplerate=stream_rate, channels=1, dtype="int16")
+    except (ValueError, sd.PortAudioError):
+        stream_rate = int(sd.query_devices(device, "input")["default_samplerate"])
+        sd.check_input_settings(device=device, samplerate=stream_rate, channels=1, dtype="int16")
+    blocksize = stream_rate * chunk_ms // 1000
+    with sd.RawInputStream(device=device, samplerate=stream_rate, channels=1, dtype="int16",
+                           blocksize=blocksize, callback=cb):
         while True:
-            yield await q.get(), rate
+            yield resample(await q.get(), stream_rate, rate), rate

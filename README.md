@@ -1,3 +1,29 @@
+# WinFall for Windows
+
+WinFall is a Windows-native voice and screen agent derived from [Freefall](https://github.com/walidboulanouar/freefall), an MIT-licensed open-source project. This repository is the primary Windows port. The shared brain, native Rust input/capture client, and WPF companion form a persistent local session.
+
+- Local Parakeet speech recognition, continuous listening, optional hold-to-talk, and spoken or typed task corrections.
+- Dry-run, Guide, Background, Private Drive, and an explicitly consented entire-desktop Drive mode.
+- Configurable planner, with GPT-6 Luna Low via the authorized ChatGPT subscription route and optional discovered local Ollama models.
+- Bounded local activity review, verified text undo, and independent action-rate limits: Normal (up to 60/min) by default, Fast (up to 120/min) by explicit selection.
+
+## Windows development release
+
+See [the latest Windows user guide](docs/windows-user-guide.md), [port acceptance checklist](docs/windows-port-checklist.md), and [Desktop Drive safety acceptance](docs/windows-drive-acceptance.md). Development MSIs are unsigned. Full physical multi-monitor Drive and production signing acceptance remain open.
+
+Prerequisites: Windows x64, .NET 8 Desktop Runtime/SDK, the pinned Rust toolchain and Python 3.13. Build from the repository root:
+
+```powershell
+dotnet build clients/windows-shell/WinFall.WindowsShell.csproj -c Release
+cargo test --locked --manifest-path clients/Cargo.toml -p freefall-client-core -p freefall-windows
+powershell -File clients/windows/packaging/build-msi.ps1 -HostPython (py -3.13 -c "import sys; print(sys.executable)") -Version 0.3.18
+```
+
+The MSI is generated under `clients/windows/packaging/out/`. The shared upstream Freefall version is independent of the Windows development MSI version. The upstream documentation and attribution are retained below.
+
+---
+
+## Upstream Freefall documentation
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-logo-dark.png">

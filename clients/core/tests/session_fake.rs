@@ -144,7 +144,7 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
     assert_eq!(results[1]["error"], "no_frame_mapping");
 
     let results = send(json!({"cmds": [
-        {"cmd_id": "legacy", "line": "click 10 20", "seq": 1},
+        {"cmd_id": "legacy-standalone", "line": "click 10 20", "seq": 1},
         {"cmd_id": "missing", "line": "click 10 20"}
     ]}));
     assert_eq!(results[0]["ok"], true);
@@ -267,6 +267,68 @@ fn private_background_session_acts_on_the_target_without_the_pointer() {
 }
 
 #[test]
+fn background_native_selection_failure_never_falls_back_to_posted_text() {
+    use freefall_client_core::backend::{Accessibility, BackgroundText};
+
+    struct NativeSelection {
+        selected: bool,
+        fail: bool,
+    }
+    impl Accessibility for NativeSelection {
+        fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            Ok(vec![])
+        }
+        fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+            unreachable!()
+        }
+        fn background_text(&mut self, target: TargetBinding, operation: BackgroundText<'_>) -> Option<Result<&'static str, String>> {
+            assert_eq!(target, APP);
+            match operation {
+                BackgroundText::SelectAll => {
+                    self.selected = true;
+                    Some(if self.fail { Err("selection_unverified".into()) } else { Ok("ax-select-all") })
+                }
+                BackgroundText::Type(text) if self.selected => {
+                    assert_eq!(text, "replacement");
+                    Some(if self.fail { Err("replacement_unverified".into()) } else { Ok("ax-value") })
+                }
+                _ => None,
+            }
+        }
+    }
+
+    for fail in [false, true] {
+        let (client_end, brain_end) = mem_pair();
+        let (mut backends, handles) = fakes::backends(Some(APP));
+        backends.ax = Box::new(NativeSelection { selected: false, fail });
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private { display: 1, binding: APP, name: "FixtureApp".into() };
+        let mut brain = Brain(brain_end);
+        brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+        let mut client = Client::new(cfg, client_end, backends);
+        client.start(Duration::from_secs(1)).unwrap();
+        brain.expect("session.create");
+        assert!(client.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements");
+        let results = command(&mut brain, &mut client, json!([
+            {"cmd_id": "select", "line": "press ctrl+a", "frame_seq": 1, "mode": "background"},
+            {"cmd_id": "replace", "line": "type \"replacement\"", "frame_seq": 1, "mode": "background"},
+        ]));
+        assert_eq!(results[0]["ok"], !fail);
+        assert_eq!(results[1]["ok"], !fail);
+        if fail {
+            assert_eq!(results[1]["error"], "replacement_unverified");
+        } else {
+            assert_eq!(results[1]["observed"]["via"], "ax-value");
+        }
+        assert!(handles.posted.borrow().is_empty(), "no raw keyboard fallback");
+    }
+}
+
+#[test]
 fn background_refuses_focus_stealing_element_lines_and_says_why() {
     // #747: in Background mode a focus line, or a press on a text field (which
     // focuses it), would pull the target to the front. The client refuses it
@@ -317,6 +379,20 @@ fn background_refuses_focus_stealing_element_lines_and_says_why() {
     let acted = h.acted.borrow();
     assert_eq!(acted.len(), 2, "the refused lines never reached the backend: {acted:?}");
     assert!(acted.iter().all(|(_, a)| *a != AxAction::Focus));
+}
+
+#[test]
+fn windows_background_undo_without_native_record_never_posts_ctrl_z() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    c.cfg.platform = Some("windows".into());
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let r = command(&mut brain, &mut c, json!([
+        {"cmd_id":"undo", "line":"press ctrl+z", "frame_seq":1, "mode":"background"}
+    ]));
+    assert!(!r[0]["ok"].as_bool().unwrap());
+    assert!(r[0]["error"].as_str().unwrap().starts_with("undo_unavailable"));
+    assert!(h.posted.borrow().is_empty());
 }
 
 #[test]
@@ -388,6 +464,172 @@ fn guide_mode_refuses_every_acting_command_and_posts_nothing() {
     assert_eq!(r[6]["observed"]["via"], json!("noop"), "say is not input");
     assert!(h.posted.borrow().is_empty(), "nothing posted in guide");
     assert!(h.acted.borrow().is_empty(), "no accessibility action in guide");
+}
+
+#[test]
+fn companion_guide_maps_points_and_draws_without_input() {
+    let (mut c, mut brain, h) = session(Mode::Guide, false);
+    c.enable_companion();
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let results = command(&mut brain, &mut c, json!([
+        {"cmd_id":"p1","line":"point 10 10 \"Look here\"","frame_seq":1,"mode":"guide"},
+        {"cmd_id":"d1","line":"highlight 10 10 10 10","frame_seq":1,"mode":"guide"},
+        {"cmd_id":"old","line":"point 10 10","frame_seq":99,"mode":"guide"},
+        {"cmd_id":"click","line":"click 10 10","frame_seq":1,"mode":"guide"}
+    ]));
+    assert_eq!(results[0]["observed"]["via"], "overlay");
+    assert_eq!(results[1]["observed"]["via"], "overlay");
+    assert_eq!(results[2]["ok"], false);
+    assert_eq!(results[3]["ok"], false);
+    let events = c.companion_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["kind"], "point");
+    assert_eq!(events[0]["label"], "Look here");
+    assert_eq!(events[0]["clip"], json!([[0.0,0.0,1280.0,800.0]]));
+    assert_eq!(events[1]["kind"], "draw");
+    assert!(h.posted.borrow().is_empty());
+    assert!(h.acted.borrow().is_empty());
+}
+
+#[test]
+fn companion_private_marks_are_clipped_and_safety_preview_is_withdrawn() {
+    let (mut c, mut brain, h) = session(Mode::Guide, true);
+    c.enable_companion();
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let results = command(&mut brain, &mut c, json!([
+        {"cmd_id":"inside","line":"point 200 100","frame_seq":1,"mode":"guide"},
+        {"cmd_id":"padding","line":"point 0 0","frame_seq":1,"mode":"guide"}
+    ]));
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[1]["ok"], false);
+    let events = c.companion_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["clip"], json!([[100.0,100.0,800.0,500.0]]));
+    brain.say("computer.safety.started", json!({"cmd_id":"p","frame_seq":1,"target":{"x":200.0,"y":100.0}}));
+    c.pump(T).unwrap();
+    assert_eq!(c.companion_events()[0]["kind"], "safety-preview");
+    brain.say("computer.safety.finished", json!({"cmd_id":"p","withdrawn":true}));
+    c.pump(T).unwrap();
+    assert_eq!(c.companion_events()[0]["kind"], "safety-clear");
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn companion_confirmation_requires_matching_prompt_and_expires() {
+    let (mut c, mut brain, _) = session(Mode::Background, true);
+    c.enable_companion();
+    brain.say("confirm.request", json!({"confirm_id":"one","summary":"Confirm fixture input","countdown_s":60}));
+    c.pump(T).unwrap();
+    assert!(c.confirmation_remaining("one").unwrap() <= 10.0);
+    assert!(!c.confirm("wrong", true).unwrap());
+    assert!(brain.idle());
+    assert!(c.confirm("one", true).unwrap());
+    assert_eq!(brain.expect("confirm.reply"), json!({"confirm_id":"one","approved":true}));
+    assert!(!c.confirm("one", true).unwrap());
+    assert_eq!(c.companion_events()[0]["kind"], "confirmation-resolved");
+    brain.say("confirm.request", json!({"confirm_id":"two","summary":"Confirm fixture input","countdown_s":0.001}));
+    c.pump(T).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    c.pump(Duration::ZERO).unwrap();
+    assert_eq!(brain.expect("confirm.reply"), json!({"confirm_id":"two","approved":false}));
+}
+
+#[test]
+fn screen_background_routes_two_apps_without_an_ambient_key_target() {
+    use std::{cell::RefCell, rc::Rc};
+    use freefall_client_core::backend::{Capture, Frame};
+    use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+    const OTHER: TargetBinding = TargetBinding { pid: 4343, start_time: 2 };
+    type Windows = Rc<RefCell<Vec<WindowInfo>>>;
+    struct Screen { capture: fakes::FakeCapture, layout: Windows }
+    impl Capture for Screen {
+        fn displays(&self) -> Vec<DisplayInfo> { self.capture.displays() }
+        fn display_bounds(&self, id: u32) -> Option<[f64;4]> { self.capture.display_bounds(id) }
+        fn windows(&self) -> Vec<WindowInfo> { self.layout.borrow().clone() }
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame,String> { self.capture.grab(display, plan) }
+    }
+    struct RoutedInput { inner: fakes::FakeInput, layout: Windows, routes: Rc<RefCell<Vec<TargetBinding>>> }
+    impl Input for RoutedInput {
+        fn name(&self) -> &'static str { "fixture-routed" }
+        fn background_target_at(&mut self, x:f64,y:f64) -> Result<TargetBinding,String> {
+            self.layout.borrow().iter().find(|w| { let [l,t,width,height]=w.rect; w.on_screen && x>=l && x<l+width && y>=t && y<t+height })
+                .map(|w| w.owner).ok_or("no_target_app".into())
+        }
+        fn background_target_valid(&mut self,target:TargetBinding) -> bool { self.layout.borrow().iter().any(|w| w.on_screen && w.owner==target) }
+        fn open_app(&mut self,name:&str,_mode:Mode,_private:Option<TargetBinding>) -> Result<TargetBinding,String> {
+            match name { "First" => Ok(APP), "Second" => Ok(OTHER), _ => Err("open_not_found".into()) }
+        }
+        fn post(&mut self,events:&[PlannedEvent],mode:Mode,target:Option<TargetBinding>) -> Result<&'static str,String> {
+            self.routes.borrow_mut().push(target.expect("never post unbound"));
+            self.inner.post(events,mode,target)
+        }
+        fn held(&self) -> Vec<String> { self.inner.held() }
+        fn release_all(&mut self) -> Result<Vec<String>,String> { self.inner.release_all() }
+        fn let_go(&mut self) -> Result<Vec<String>,String> { self.inner.let_go() }
+    }
+    let layout = Rc::new(RefCell::new(vec![
+        WindowInfo {owner:APP,rect:[100.0,100.0,400.0,300.0],on_screen:true},
+        WindowInfo {owner:OTHER,rect:[650.0,100.0,400.0,300.0],on_screen:true},
+    ]));
+    let routes = Rc::new(RefCell::new(Vec::new()));
+    let (mut backends,h)=fakes::backends(None);
+    h.alive.borrow_mut().extend([(APP.pid,APP.start_time),(OTHER.pid,OTHER.start_time)]);
+    backends.capture=Box::new(Screen { capture:fakes::FakeCapture::new(),layout:layout.clone() });
+    backends.input=Box::new(RoutedInput {inner:fakes::FakeInput::default(),layout:layout.clone(),routes:routes.clone()});
+    let (client_end,brain_end)=mem_pair();
+    let mut brain=Brain(brain_end);
+    let mut cfg=ClientConfig::new("freefall-windows/0.3");
+    cfg.mode=Mode::Background;
+    cfg.background_screen_consent=true;
+    brain.say("session.created",json!({"session":"s_1","brain":"fixture"}));
+    let mut c=Client::new(cfg,client_end,backends);
+    c.start(T).unwrap();
+    let create=brain.expect("session.create");
+    assert_eq!(create["target_app"],Value::Null,"capture stays full-screen");
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let results=command(&mut brain,&mut c,json!([
+        {"cmd_id":"unbound","line":"type \"never\"","frame_seq":1},
+        {"cmd_id":"a-point","line":"click 200 200","frame_seq":1},
+        {"cmd_id":"a-key","line":"type \"First\"","frame_seq":1},
+        {"cmd_id":"b-point","line":"click 800 200","frame_seq":1},
+        {"cmd_id":"b-key","line":"type \"Second\"","frame_seq":1},
+        {"cmd_id":"drag-cross","line":"drag 200 200 800 200","frame_seq":1},
+        {"cmd_id":"after-failure","line":"press return","frame_seq":1}
+    ]));
+    assert_eq!(results.iter().map(|r| r["ok"].as_bool().unwrap()).collect::<Vec<_>>(),[false,true,true,true,true,false,false]);
+    assert_eq!(*routes.borrow(),[APP,APP,OTHER,OTHER]);
+    // The point in the old frame is now occupied by a different app; no
+    // input may be sent to the new owner on the basis of that stale frame.
+    layout.borrow_mut().insert(0,WindowInfo {owner:OTHER,rect:[100.0,100.0,400.0,300.0],on_screen:true});
+    let result=command(&mut brain,&mut c,json!([{"cmd_id":"stale","line":"click 200 200","frame_seq":1}]));
+    assert_eq!(result[0]["ok"],false);
+    assert_eq!(routes.borrow().len(),4);
+    // Explicit open selects the exact app for the following keys. A PID reuse
+    // invalidates even that selection, and no key ever has a global fallback.
+    let result=command(&mut brain,&mut c,json!([
+        {"cmd_id":"open-second","line":"open \"Second\"","frame_seq":1},
+        {"cmd_id":"open-key","line":"type \"Opened\"","frame_seq":1}
+    ]));
+    assert_eq!(result[0]["ok"],true);
+    assert_eq!(result[1]["ok"],true);
+    assert_eq!(routes.borrow().last(),Some(&OTHER));
+    h.alive.borrow_mut().insert(OTHER.pid,999);
+    let result=command(&mut brain,&mut c,json!([{"cmd_id":"reused","line":"press return","frame_seq":1}]));
+    assert_eq!(result[0]["ok"],false);
+    assert_eq!(routes.borrow().len(),5);
+    h.alive.borrow_mut().insert(OTHER.pid,OTHER.start_time);
+    layout.borrow_mut().remove(0);
+    let results=command(&mut brain,&mut c,json!([
+        {"cmd_id":"hold-first","line":"click 200 200","frame_seq":1},
+        {"cmd_id":"hold-key","line":"hold shift","frame_seq":1},
+        {"cmd_id":"held-switch","line":"click 800 200","frame_seq":1},
+        {"cmd_id":"held-followup","line":"press return","frame_seq":1}
+    ]));
+    assert_eq!(results.iter().map(|r| r["ok"].as_bool().unwrap()).collect::<Vec<_>>(),[true,true,false,false]);
+    assert_eq!(routes.borrow().len(),7,"switch was refused before any input to the second app");
 }
 
 #[test]
@@ -646,6 +888,49 @@ fn escape_twice_releases_what_the_agent_holds() {
 }
 
 #[test]
+fn stop_now_reuses_escape_safety_and_is_safe_to_repeat() {
+    let (mut c, mut brain, h) = drive_session();
+    brain.say(
+        "computer.commands",
+        json!({
+            "cmds": [
+                cmd("c1", "hold shift"),
+                cmd("c2", "wait 100"),
+                cmd("c3", "press a")
+            ]
+        }),
+    );
+    c.pump(T).unwrap();
+    brain.expect("computer.command.results");
+    assert_eq!(h.held.borrow().names(), ["shift"]);
+
+    c.stop_now().unwrap();
+    assert!(c.stopped());
+    assert!(h.held.borrow().is_empty());
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope": "escape", "cmd_ids": ["c2", "c3"], "released": ["shift"]})
+    );
+    let results = brain.expect("computer.command.results")["results"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        results.iter().map(|r| r["cmd_id"].clone()).collect::<Vec<_>>(),
+        vec![json!("c2"), json!("c3")]
+    );
+    assert!(
+        results
+            .iter()
+            .all(|r| r["error"] == "bad_command: interrupted by the user")
+    );
+
+    c.stop_now().unwrap();
+    assert!(brain.idle(), "a repeated stop sends no duplicate NACK/results");
+    assert!(h.held.borrow().is_empty());
+}
+
+#[test]
 fn a_stop_mid_drag_lets_go_where_the_button_went_down() {
     // Esc twice, a takeover or exit while the agent drags: letting go over
     // whatever the pointer was dragged onto would fire it.
@@ -811,7 +1096,7 @@ fn a_failed_post_releases_and_so_do_release_all_and_exit() {
 
 #[test]
 fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
-    let open = |name: &str, mode: &str| json!([{"cmd_id": "c1", "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode}]);
+    let open = |name: &str, mode: &str| json!([{"cmd_id": format!("open-{name}"), "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode}]);
     let (mut c, mut brain, _) = session(Mode::DryRun, false);
     let r = command(&mut brain, &mut c, open("Notepad", "dry-run"));
     assert_eq!(r[0]["observed"], json!({"via": "dry-run", "planned": ["open"]}));
@@ -874,7 +1159,8 @@ fn a_wait_holds_back_later_commands_and_the_session_stays_responsive() {
 
 #[test]
 fn stop_cuts_a_wait_short_and_drops_what_follows() {
-    let batch = json!({"cmds": [cmd("c1", "hold shift"), cmd("c2", "wait 60"), cmd("c3", "press a")]});
+    let batch = json!({"cmds": [cmd("c1", "hold shift"), cmd("c2", "wait 10000"), cmd("c3", "press a")]});
+    let started = Instant::now();
     let (mut c, mut brain, h) = drive_session();
     brain.say("computer.commands", batch.clone());
     c.pump(T).unwrap();
@@ -886,9 +1172,10 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     );
     let refused = brain.expect("computer.command.results")["results"].clone();
     assert_eq!(refused[1]["error"], json!("bad_command: interrupted by the user"));
+    assert!(started.elapsed() < Duration::from_secs(1), "stop must not wait for the 10-second command");
 
     // The brain ends the task: nothing is sent back, and Shift comes up.
-    brain.say("computer.commands", batch);
+    brain.say("computer.commands", json!({"cmds": [cmd("c4", "hold shift"), cmd("c5", "wait 60"), cmd("c6", "press a")]}));
     c.pump(T).unwrap();
     brain.expect("computer.command.results");
     brain.say("computer.label.updated", json!({"label": "Paused"}));

@@ -31,9 +31,9 @@ from freefall.types import Frame
 STUB = Path(__file__).with_name("codex_stub.py")
 MSGS = [Message("system", "SYSTEM PROMPT"), Message("user", "Task: open a new Safari tab")]
 FRAME = Frame(b"\xff\xd8jpeg", 64, 40, 0.0)
-# Trusting a Codex rests on POSIX owners and mode bits; on Windows none is
-# trusted (test_doctor_without_posix_ownership_checks), and the stub runs by shebang.
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="no Codex is trusted on Windows yet")
+# These specific fixtures exercise POSIX ownership/mode bits or execute the
+# Python stub by shebang. Windows has separate native ACL-based trust checks.
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership or shebang fixture")
 
 
 @pytest.fixture(autouse=True)
@@ -51,7 +51,7 @@ def codex(tmp_path, monkeypatch):
     Codex a trimmed environment, so the stub's settings travel in a file the
     wrapper loads, not in environment variables."""
     if sys.platform == "win32":
-        pytest.skip("no Codex is trusted on Windows yet")
+        pytest.skip("the POSIX shebang stub is not a native Windows executable")
     exe = tmp_path / "bin" / "codex"
     exe.parent.mkdir()
     settings = tmp_path / "stub-settings.json"
@@ -119,8 +119,9 @@ def unexpected_status(_):
 
 
 def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
-    """Windows has no getuid. Neither discovery nor an explicit path can establish trust."""
+    """A POSIX-like host without getuid cannot establish POSIX ownership."""
     exe = make_exe(tmp_path / "bin/codex")
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.delattr(os, "getuid", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("PATH", str(exe.parent))
@@ -139,6 +140,33 @@ def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
     assert chatgpt_plan_check(Config(provider="chatgpt:"), status=unexpected_status) == (line, fix)
     with pytest.raises(ProviderError, match="ownership"):
         collect(get_provider("codex:", cfg))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows native ACL trust route")
+def test_windows_doctor_uses_native_trust_without_getuid(tmp_path, monkeypatch):
+    from freefall.providers import windows_trust
+
+    exe = make_exe(tmp_path / "bin/codex.exe")
+    monkeypatch.delattr(os, "getuid", raising=False)
+    monkeypatch.setattr(windows_trust, "safe_owner", lambda path: path in {exe, exe.parent})
+    cfg = Config(provider="chatgpt:", codex_bin=str(exe))
+    assert chatgpt.ownership_issue() is None
+    assert chatgpt.find_codex(cfg) == str(exe)
+    seen = []
+    def status(path):
+        seen.append(path)
+        return "chatgpt"
+    line, fix = chatgpt_plan_check(cfg, status=status)
+    assert "signed in with ChatGPT" in line and "selected" in line and fix is None
+    assert seen == [str(exe)]
+    # Failure of the Windows ACL check must still refuse discovery and avoid
+    # even invoking login status. No POSIX ownership fallback is involved.
+    monkeypatch.setattr(windows_trust, "safe_owner", lambda path: False)
+    assert chatgpt.find_codex(cfg) is None
+    line, fix = chatgpt_plan_check(cfg, status=unexpected_status)
+    assert "not found" in line and fix
+    with pytest.raises(ProviderError, match="trusted Codex CLI"):
+        collect(get_provider("chatgpt:", cfg))
 
 
 @posix_only

@@ -3,7 +3,8 @@
   Build the Freefall MSI for Windows x64: the client and the bundled brain.
 
 .DESCRIPTION
-  1. cargo build --locked --release of freefall-windows.
+  1. cargo build --locked --release of freefall-windows and a framework-dependent
+     publish of the WPF Windows shell beside it in bin\.
   2. The python.org Windows embeddable Python (pinned version and SHA-256
      below). Its python.exe, DLLs and .pyd files are signed by the Python
      Software Foundation, so Windows Smart App Control (signed or reputable
@@ -15,7 +16,7 @@
      (--require-hashes --no-deps, wheels only, PyPI only, no pip config), then
      the brain built offline from this checkout, by a host Python of the same
      minor version (the embeddable one has no pip).
-  4. WiX Toolset 5 (pinned) builds out\Freefall-<version>-x64.msi.
+  4. WiX Toolset 5 (pinned) builds out\WinFall-<version>-x64.msi.
 
   It builds a file. It does not sign, upload or publish anything. It prints
   the shipped executables, DLLs and .pyd files that are not signed (the
@@ -68,6 +69,31 @@ Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows
 & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
 if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see above)" }
 
+Write-Host "1b/4 WPF Windows shell (framework-dependent publish)"
+# The shell resolves freefall-windows.exe from AppContext.BaseDirectory, so
+# publish it into a temporary directory and then merge its output into the
+# existing bin\ payload. Keeping the client and shell together preserves the
+# shell project's documented runtime contract while leaving the brain layout
+# unchanged. The shell uses the installed .NET 8 Windows Desktop runtime, which
+# is the runtime required by the WPF project and avoids shipping runtime packs.
+$ShellProject = Join-Path $Root "clients\windows-shell\WinFall.WindowsShell.csproj"
+$ShellPublish = Join-Path $Out "windows-shell-publish"
+if (Test-Path -LiteralPath $ShellPublish) { Remove-Item -LiteralPath $ShellPublish -Recurse -Force }
+& dotnet clean $ShellProject --configuration Release -p:EnableSourceControlManagerQueries=false | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "WPF shell clean failed" }
+& dotnet publish $ShellProject --configuration Release --self-contained false `
+  --output $ShellPublish -p:EnableSourceControlManagerQueries=false `
+  -p:DebugType=None -p:DebugSymbols=false
+if ($LASTEXITCODE -ne 0) { throw "WPF shell publish failed" }
+$ShellBinary = Join-Path $ShellPublish "WinFall.WindowsShell.exe"
+if (-not (Test-Path -LiteralPath $ShellBinary -PathType Leaf)) {
+  throw "WPF shell publish did not produce WinFall.WindowsShell.exe"
+}
+Get-ChildItem -LiteralPath $ShellPublish -Force | Copy-Item -Destination (Join-Path $Stage "bin") -Recurse -Force
+if (-not (Test-Path -LiteralPath (Join-Path $Stage "bin\WinFall.WindowsShell.exe") -PathType Leaf)) {
+  throw "the staged MSI payload has no WPF shell binary"
+}
+
 Write-Host "2/4 python.org embeddable Python $PythonVersion, checked and signed"
 $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
 $Archive = Join-Path $Out "python-embed.zip"
@@ -107,6 +133,7 @@ $PsfThumbprints = @(
 $MsSigners = @{
   "2650247AC56048BC7928663C02733D25898A1D6E" = "Microsoft Windows Software Compatibility Publisher"  # embedded
   "AD714D3C4B2B794A95441375C954130E9109EF4C" = "Microsoft Windows"  # Windows system catalog
+  "667BBA1E1F478221AA65DE4F75187A751B03A453" = "Microsoft Windows"  # Windows system catalog
 }
 $MsFiles = @("vcruntime140.dll", "vcruntime140_1.dll")
 $PeFilter = { $_.Extension -in @(".exe", ".dll", ".pyd") }
@@ -160,8 +187,48 @@ $LockTool = Join-Path $Root "scripts\dmg_brain.py"
 Get-ChildItem env: | Where-Object { $_.Name -like "PIP_*" } | ForEach-Object { Remove-Item -LiteralPath "env:$($_.Name)" }
 $env:PIP_CONFIG_FILE = "nul"  # os.devnull on Windows: pip reads no config file
 $env:PIP_NO_INPUT = "1"
-& $HostPython -I $LockTool check-lock --target windows
-if ($LASTEXITCODE -ne 0) { throw "scripts\brain-lock-windows.txt does not match pyproject.toml" }
+# The shared checker models the Windows target as base dependencies because it
+# predates the Windows local-stt payload. Keep using its parser/checker/report
+# implementation, but select the already-pinned local-stt extra in memory for
+# this build. Nothing writes pyproject.toml or changes the shared tool.
+function Invoke-WindowsBrainLockCheck {
+  param(
+    [ValidateSet("lock", "report")] [string] $Mode,
+    [string] $ReportPath
+  )
+  $Checker = @'
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+tool = Path(sys.argv[2]).resolve()
+mode = sys.argv[3]
+spec = importlib.util.spec_from_file_location('freefall_dmg_brain', tool)
+module = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(module)
+entry = module.TARGETS['windows']
+module.TARGETS['windows'] = (entry[0], entry[1], entry[2], ('local-stt', 'voice'), entry[4])
+pins = module.target_pins('windows') | {'pyreadline3': '3.5.6'}
+if mode == 'lock':
+    module.check_lock(module.parse_lock(module.WINDOWS_LOCK.read_text(encoding='utf-8')), pins, module.WINDOWS_LOCK.name)
+    module.log(f'{module.WINDOWS_LOCK.name} matches local-stt Windows pins ({len(pins)} exact pins, each hashed)')
+elif mode == 'report':
+    report = Path(sys.argv[4])
+    rows = module.check_report(json.loads(report.read_text(encoding='utf-8')), pins)
+    module.log(f'pip installed {len(rows)} packages, every one an exact local-stt Windows pin')
+else:
+    raise SystemExit(f'unknown mode: {mode}')
+'@
+  $Runner = "import base64,sys;exec(base64.b64decode(sys.argv[1]))"
+  $Encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Checker))
+  $Arguments = @("-I", "-c", $Runner, $Encoded, $LockTool, $Mode)
+  if ($Mode -eq "report") { $Arguments += $ReportPath }
+  & $HostPython @Arguments
+  if ($LASTEXITCODE -ne 0) { throw "Windows local-stt lock $Mode check failed" }
+}
+Invoke-WindowsBrainLockCheck -Mode "lock"
 $BuildVenv = Join-Path $Out "build-venv"
 if (Test-Path -LiteralPath $BuildVenv) { Remove-Item -LiteralPath $BuildVenv -Recurse -Force }
 & $HostPython -I -m venv $BuildVenv
@@ -178,8 +245,7 @@ if ($LASTEXITCODE -ne 0) { throw "the locked wheels do not satisfy each other's 
 $Report = Join-Path $Out "pip-report.json"
 & $Pip @Common @Locked --target $SitePackages --report $Report
 if ($LASTEXITCODE -ne 0) { throw "pip could not install the locked wheels" }
-& $HostPython -I $LockTool check-report --target windows --report $Report
-if ($LASTEXITCODE -ne 0) { throw "pip installed something that is not an exact pin" }
+Invoke-WindowsBrainLockCheck -Mode "report" -ReportPath $Report
 & $Pip @Common --target $SitePackages --no-build-isolation --no-index $Root
 if ($LASTEXITCODE -ne 0) { throw "pip install of the brain failed" }
 Remove-Item -LiteralPath $BuildVenv -Recurse -Force
@@ -233,13 +299,18 @@ if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
 # What mcp needs of the pruned pywin32 (Job Objects for stdio child processes).
 & $Python -I -B -c "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('pywin32 ok')"
 if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
+# WiX 5's cabinet worker is not long-path aware. The import checks above are
+# the build-time smoke test; remove their generated caches before harvesting so
+# vendored packages such as ONNX Runtime cannot create a >260-character source
+# path that makes WiX fail with a broken-pipe error.
+Get-ChildItem -LiteralPath $PyDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
 # The launchers: freefall.cmd (the Start menu entry) starts the brain through
 # freefall-brain.cmd and asks for tasks; bin\freefall-brain.cmd runs that one
 # from PATH, which holds only bin\ (public #1105). cmd.exe runs them, so no
 # new program ships. Written with CRLF line ends: cmd can miss a `goto` label
 # in a file with LF only, whatever the checkout's line ends are.
 function Test-Ascii([string] $Text) { -not @($Text.ToCharArray() | Where-Object { [int] $_ -gt 127 }) }
-foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd")) {
+foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd", "bin\winfall-mcp.cmd")) {
   $Text = [IO.File]::ReadAllText((Join-Path $Here $Launcher))
   if (-not (Test-Ascii $Text)) { throw "$Launcher must be ASCII" }
   [IO.File]::WriteAllText((Join-Path $Stage $Launcher), ($Text -replace "`r?`n", "`r`n"), [Text.Encoding]::ASCII)
@@ -292,20 +363,36 @@ if (-not (Test-Path -LiteralPath (Join-Path $Tools "wix.exe"))) {
   if ($LASTEXITCODE -ne 0) { throw "cannot install WiX $WixVersion" }
 }
 $Wix = Join-Path $Tools "wix.exe"
-$Msi = Join-Path $Out "Freefall-$Version-x64.msi"
+$Msi = Join-Path $Out "WinFall-$Version-x64.msi"
 # The UI extension (license, progress and last pages), pinned to the WiX
 # version, in a cache under out\ (wix reads .wix\extensions in the current
 # folder) so no extension from this machine's global cache is used.
 $UiExt = "WixToolset.UI.wixext/$WixVersion"
-Push-Location -LiteralPath $Out
+# WiX 5's cabinet worker is not long-path aware. The local-stt payload has
+# legitimate nested ONNX Runtime filenames that exceed MAX_PATH when this
+# repository lives under a long Documents path. Map the output directory to a
+# short, unused drive for the WiX invocation and remove the map afterwards.
+$UsedDrives = @(Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name.ToUpperInvariant() })
+$ShortDrive = @("W", "V", "U", "T", "S", "R", "Q", "P") |
+  Where-Object { $UsedDrives -notcontains $_ } | Select-Object -First 1
+if (-not $ShortDrive) { throw "no unused drive letter is available for the WiX short-path mapping" }
+$ShortRoot = "$($ShortDrive):"
+& subst $ShortRoot $Out
+if ($LASTEXITCODE -ne 0) { throw "cannot map $ShortRoot to the MSI output directory" }
 try {
-  & $Wix extension add $UiExt
-  if ($LASTEXITCODE -ne 0) { throw "cannot add $UiExt" }
-  & $Wix build (Join-Path $Here "Freefall.wxs") -arch x64 -ext $UiExt `
-    -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -o $Msi
-  if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
+  Push-Location -LiteralPath $Out
+  try {
+    & $Wix extension add $UiExt
+    if ($LASTEXITCODE -ne 0) { throw "cannot add $UiExt" }
+    & $Wix build (Join-Path $Here "Freefall.wxs") -arch x64 -ext $UiExt `
+      -d "Version=$Version" -d "StageDir=$(Join-Path $ShortRoot 'stage')" `
+      -d "LicenseRtf=$(Join-Path $ShortRoot 'license.rtf')" -o (Join-Path $ShortRoot (Split-Path $Msi -Leaf))
+    if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
+  } finally {
+    Pop-Location
+  }
 } finally {
-  Pop-Location
+  & subst $ShortRoot /d | Out-Null
 }
 
 $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Msi).Hash

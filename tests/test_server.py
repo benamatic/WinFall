@@ -86,6 +86,73 @@ async def ack(ws, c, ok=True):
     )
 
 
+def test_owned_windows_user_steering_cancels_old_generation_before_new_task(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    async def run():
+        s = Session(Config(provider="chatgpt:gpt-6-luna"), ws=object())
+        s.owner, s.platform = True, "windows"
+        events = []
+        async def emit(kind, **data):
+            events.append((kind, data))
+        s.emit = emit
+        old = s.tasks.add("Make the fixture amber", activate=True)
+        s.current = old.id
+        cancelled = asyncio.Event()
+        async def work():
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        s.job = asyncio.create_task(work())
+        await asyncio.sleep(0)
+        async def start(text, user=False, correction=False):
+            assert cancelled.is_set() and s.current is None and not s.stopping
+            assert user and correction and "amber" in text and "violet" in text
+            return {"task_id": 99}
+        s.start = AsyncMock(side_effect=start)
+        result = await s.submit_user("Actually violet")
+        assert result == {"task_id": 99}
+        assert s.job.cancelled() and old.id in s.stopped
+        assert events[0] == ("computer.label.updated", {"label":"Steering"})
+        assert any(kind == "task.updated" and data["state"] == "stopped" for kind, data in events)
+        s.tasks.close()
+
+    asyncio.run(run())
+
+
+def test_owned_windows_partial_correction_stops_work_but_preserves_audio(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    async def run():
+        s = Session(Config(provider="chatgpt:gpt-6-luna", stt="parakeet:v3"), ws=object())
+        s.owner, s.platform = True, "windows"
+        s.emit = AsyncMock()
+        old = s.tasks.add("Set the fixture to orange", activate=True)
+        s.current = old.id
+        s.job = asyncio.create_task(asyncio.sleep(60))
+        await asyncio.sleep(0)
+        class Early:
+            def preview(self): return "Actually."
+        s.early = Early()
+        s.audio.extend(b"\x01\x00" * 100)
+        s.start = AsyncMock()
+        await s.maybe_early_intent()
+        assert s.job.cancelled() and old.id in s.stopped
+        assert s.early_correction == old.title and len(s.audio) == 200
+        assert s.early is not None and s.status == "Steering"
+        s.start.assert_not_awaited()
+        s.early = None
+        await s.listen(b"", transcript="Actually purple", early_correction=s.early_correction)
+        s.start.assert_awaited_once()
+        revised = s.start.await_args.args[0]
+        assert "orange" in revised and "purple" in revised
+        assert s.start.await_args.kwargs["correction"] is True
+        s.tasks.close()
+
+    asyncio.run(run())
+
+
 def test_streaming_and_audio(monkeypatch):
     ready = asyncio.Event()
 

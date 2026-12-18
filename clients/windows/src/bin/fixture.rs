@@ -4,6 +4,8 @@
 //! It prints `ready pid=N` once shown, `pressed name=TEXT` on every press of
 //! the button, and exits by itself after two minutes.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("freefall-fixture is a Win32 app; it runs on Windows only");
@@ -25,11 +27,14 @@ mod app {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
-        GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
-        RegisterClassW, SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-        WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        GetDlgItem, GetForegroundWindow, GetMessageW, GetWindowTextW, HMENU, HWND_TOPMOST, IDC_ARROW, KillTimer,
+        LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_COMMAND, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE, WS_POPUP, WS_TABSTOP,
+        WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -107,8 +112,32 @@ mod app {
     }
 
     pub fn run() -> windows::core::Result<()> {
+        // The closed-app launcher test copies this GUI executable to a
+        // unique App Paths name. It takes no command-line arguments and
+        // defaults to a disposable nonactivating window on that test lane.
+        let closed = std::env::current_exe().ok().and_then(|path| path.file_name()?.to_str().map(str::to_owned))
+            .is_some_and(|name| name.starts_with("WinFallClosedFixture-"));
+        let background = closed || std::env::args().any(|arg| arg == "--background-fixture");
+        let position = std::env::args()
+            .find_map(|arg| {
+                let raw = arg.strip_prefix("--fixture-position=")?;
+                let (x, y) = raw.split_once(',')?;
+                Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?))
+            })
+            .unwrap_or(if closed { (2180, 80) } else { (120, 120) });
+        let drive_size = std::env::args().find_map(|arg| {
+            let (width, height) = arg.strip_prefix("--fixture-drive-size=")?.split_once(',')?;
+            let (width, height) = (width.parse::<i32>().ok()?, height.parse::<i32>().ok()?);
+            (width >= 440 && height >= 200).then_some((width, height))
+        });
+        if drive_size.is_some() {
+            // The isolated desktop acceptance must cover physical monitor pixels.
+            let _ = freefall_windows::win::init();
+        }
+        let (width, height) = drive_size.unwrap_or((440, 200));
         // SAFETY: a plain Win32 window on this thread with its message loop.
         unsafe {
+            let foreground = GetForegroundWindow();
             let instance = GetModuleHandleW(None)?;
             let class = w!("FreefallFixture");
             let wc = WNDCLASSW {
@@ -121,24 +150,32 @@ mod app {
             };
             RegisterClassW(&wc);
             let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                if background {
+                    WS_EX_NOACTIVATE
+                } else {
+                    WINDOW_EX_STYLE(0)
+                },
                 class,
                 w!("Freefall Fixture"),
-                WS_POPUP | WS_BORDER | WS_VISIBLE,
-                120,
-                120,
-                440,
-                200,
+                if background {
+                    WS_POPUP | WS_BORDER
+                } else {
+                    WS_POPUP | WS_BORDER | WS_VISIBLE
+                },
+                position.0,
+                position.1,
+                width,
+                height,
                 None,
                 None,
                 Some(instance.into()),
                 None,
             )?;
             child(hwnd, w!("STATIC"), w!("Name"), 0, 100, [12, 16, 80, 20])?;
-            child(
+            let name = child(
                 hwnd,
                 w!("EDIT"),
-                w!(""),
+                if background { w!("old fixture value") } else { w!("") },
                 (WS_BORDER | WS_TABSTOP).0 | ES_AUTOHSCROLL as u32,
                 NAME_ID,
                 [100, 12, 300, 26],
@@ -161,7 +198,35 @@ mod app {
                 BUTTON_ID,
                 [100, 110, 140, 34],
             )?;
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            if background {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                // Only explicitly placed test fixtures need to be above
+                // another app for the actual screen hit-test. Keep their
+                // own no-activate style and never change global focus.
+                if std::env::args().any(|arg| arg.starts_with("--fixture-position=")) {
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        position.0,
+                        position.1,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    )?;
+                }
+                // Establish focus inside the disposable app's own thread,
+                // with a no-activate window. Never call SetForegroundWindow.
+                let _ = SetFocus(Some(name));
+                if GetForegroundWindow() != foreground {
+                    eprintln!("fixture refused: foreground changed");
+                    return Ok(());
+                }
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                if drive_size.is_some() {
+                    SetWindowPos(hwnd, Some(HWND_TOPMOST), position.0, position.1, width, height, SWP_SHOWWINDOW)?;
+                }
+            }
             SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
             println!("ready pid={}", std::process::id());
             let _ = std::io::stdout().flush();

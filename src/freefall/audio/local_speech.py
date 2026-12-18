@@ -71,20 +71,24 @@ class LocalModel:
 MODELS = {
     "parakeet:v3": LocalModel(
         "parakeet-tdt-0.6b-v3-int8",
-        "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        "36f28a2de19134f6ff12d6fe9da639041b92ae7f",
+        # MatMul-only int8 keeps the encoder's convolutions in float32.  The
+        # upstream all-operator int8 export produces poor text on CPUs such as
+        # the Windows i7-8700K (AVX2, no VNNI); this export is CPU-oriented and
+        # was verified with the pinned onnx-asr loader and local TTS fixtures.
+        "SoldaLabs/parakeet-tdt-0.6b-v3-onnx-int8-mm",
+        "9690db3523c5d6eb71395a3dcae192dbb08da1b7",
         {
-            "config.json": ("config.json", 131, "7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd"),
+            "config.json": ("config.json", 97, "666903c76b9798caf2c210afd4f6cd60b08a8dbf9800ec8d7a3bc0d2148ac466"),
             "vocab.txt": ("vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
             "decoder_joint-model.int8.onnx": (
                 "decoder_joint-model.int8.onnx",
-                18202004,
-                "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
+                53592358,
+                "2ad35458d1749d5b4b8981a5724d176bb5f9a3d84220bde380660935d178cff9",
             ),
             "encoder-model.int8.onnx": (
                 "encoder-model.int8.onnx",
-                652183999,
-                "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
+                879648739,
+                "72aa1c9100c2004dd3728742f0e1254e42c30ef14115d050f0ec9e17a030178e",
             ),
         },
         "nemo-conformer-tdt",
@@ -385,6 +389,11 @@ def preload(spec: str) -> None:
     """Load the model in the background, so the first request does not wait."""
     if problem(spec) is None:
         threading.Thread(target=_run, args=(spec, None), name="speech-model", daemon=True).start()
+
+
+def preload_on_caller(spec: str) -> None:
+    """Initialize native speech libraries and model before Windows starts its event loop."""
+    _run(spec, None)
 
 
 class LocalTranscription:

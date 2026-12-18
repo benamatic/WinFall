@@ -479,6 +479,10 @@ class LabelSession:
         self.posted: list[dict] = []
         self.acted: list = []
         self.action_times: list = []
+        from freefall.server.effects import EffectJournal
+        self.effects = EffectJournal()
+        self.current, self.generation = None, 0
+        self.platform, self.stopping, self.stop_epoch = None, False, 0
 
     def validate_mode(self, mode):
         pass
@@ -514,6 +518,23 @@ def test_a_stop_while_the_label_goes_out_posts_nothing(how):
     else:
         assert s.posted == [] and t.extra["skipped"] == "interrupted" and "error" not in t.extra
         assert brain._turn_actions == []
+
+
+def test_new_frame_during_label_prevents_stale_coordinate_send():
+    from freefall.server.dispatch import WireSink
+    from test_inspect_never_aborts import jpeg
+
+    brain, _, _, _ = build()
+    old = brain.ring.push(Frame(jpeg("white"), 400, 300, brain.clock.now() - 2))
+
+    def change_frame(b):
+        b.ring.push(Frame(jpeg("black"), 400, 300, b.clock.now()))
+
+    s = LabelSession({"brain": brain}, change_frame)
+    s.clock, s.ring = brain.clock, brain.ring
+    result = asyncio.run(WireSink(s).execute(parse_line("click 20 20"), old))
+    assert result.error == "stale_target"
+    assert not s.posted and not s.effects.entries
 
 
 def test_the_session_brain_gives_its_sink_the_stop_check():

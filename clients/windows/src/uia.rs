@@ -238,6 +238,26 @@ pub fn locate<'a>(
     roots.iter().find_map(|r| walk(r, el, start_time, target))
 }
 
+/// Fingerprint of a selected field's complete value. The value itself is
+/// never retained between commands; a change invalidates the selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelectionFingerprint {
+    length: usize,
+    hash: u64,
+}
+
+impl SelectionFingerprint {
+    pub(crate) fn new(value: &str) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        Self {
+            length: value.encode_utf16().count(),
+            hash: hasher.finish(),
+        }
+    }
+}
+
 /// What the backend does through UI Automation for one action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiaAct {
@@ -313,6 +333,13 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
 mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
+
+    #[test]
+    fn selection_fingerprint_rejects_changed_values_even_at_same_length() {
+        assert_eq!(SelectionFingerprint::new("old ??"), SelectionFingerprint::new("old ??"));
+        assert_ne!(SelectionFingerprint::new("old ??"), SelectionFingerprint::new("new ??"));
+        assert_ne!(SelectionFingerprint::new("old ??"), SelectionFingerprint::new("old A"));
+    }
 
     #[test]
     fn a_document_is_not_a_text_field() {

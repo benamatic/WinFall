@@ -87,6 +87,42 @@ pub fn crop(src: &Bgra, origin: [f64; 2], region: [f64; 4]) -> Result<Bgra, Stri
     })
 }
 
+/// Black out password field rectangles before resampling or JPEG encoding.
+/// Rectangles are physical screen pixels, and the image starts at `origin`.
+/// A small outward margin covers fractional/UIA border rounding. Invalid
+/// bounds hold the frame, never silently turn a password field into a no-op.
+pub fn redact_passwords(img: &mut Bgra, origin: [f64; 2], rects: &[[f64; 4]]) -> Result<(), String> {
+    for r in rects {
+        if !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0 {
+            return Err("frame held: password field has no usable bounds".into());
+        }
+        let local = [r[0] - origin[0] - 4.0, r[1] - origin[1] - 4.0, r[2] + 8.0, r[3] + 8.0];
+        if let Some([x, y, w, h]) = clamp_rect(local, img.width, img.height) {
+            for row in y..y + h {
+                let start = (row as usize * img.width as usize + x as usize) * 4;
+                for px in img.data[start..start + w as usize * 4].chunks_exact_mut(4) {
+                    px.copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The bounding physical rectangle for a complete virtual desktop. Invalid,
+/// empty or unreasonably large arrangements are never allocated.
+pub fn desktop_bounds(monitors: &[[i32; 4]]) -> Option<[f64; 4]> {
+    if monitors.is_empty() || monitors.iter().any(|r| r[2] <= r[0] || r[3] <= r[1]) { return None; }
+    let left = monitors.iter().map(|r| r[0]).min()?;
+    let top = monitors.iter().map(|r| r[1]).min()?;
+    let right = monitors.iter().map(|r| r[2]).max()?;
+    let bottom = monitors.iter().map(|r| r[3]).max()?;
+    let width = i64::from(right) - i64::from(left);
+    let height = i64::from(bottom) - i64::from(top);
+    if width <= 0 || height <= 0 || width.checked_mul(height)? > 32_000_000 { return None; }
+    Some([f64::from(left), f64::from(top), width as f64, height as f64])
+}
+
 /// One captured window of the target: its pixels and where they sit
 /// (global pixels, top-left), and the parts of it the plan keeps.
 pub struct Layer<'a> {
@@ -229,6 +265,24 @@ pub fn capture_unavailable(session: Option<u32>, supported: Result<bool, String>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn password_redaction_translates_negative_origins_clips_and_precedes_resampling() {
+        let mut image = Bgra {
+            width: 32,
+            height: 32,
+            data: vec![255; 32 * 32 * 4],
+        };
+        redact_passwords(&mut image, [-100.0, -50.0], &[[-93.0, -43.0, 4.0, 4.0]]).unwrap();
+        assert_eq!(image.px(7, 7), &[0, 0, 0, 255]);
+        assert_eq!(image.px(3, 3), &[0, 0, 0, 255]);
+        assert_eq!(image.px(0, 0), &[255, 255, 255, 255]);
+        assert_eq!(image.px(31, 31), &[255, 255, 255, 255]);
+        let scaled = fit(image.clone(), 16);
+        assert_eq!(scaled.px(4, 4), &[0, 0, 0, 255]);
+        assert!(redact_passwords(&mut image, [0.0, 0.0], &[[0.0, 0.0, 0.0, 2.0]]).is_err());
+        assert!(redact_passwords(&mut image, [0.0, 0.0], &[[f64::NAN, 0.0, 3.0, 2.0]]).is_err());
+    }
+
     use super::*;
 
     #[test]
@@ -578,6 +632,23 @@ mod tests {
                 "region {region:?}"
             );
         }
+    }
+
+    #[test]
+    fn virtual_desktop_composite_preserves_negative_origins_and_black_gaps() {
+        let monitors = [[-4,0,-1,2],[0,-1,2,2]];
+        let region = desktop_bounds(&monitors).unwrap();
+        assert_eq!(region,[-4.0,-1.0,6.0,3.0]);
+        let left = solid(3,2,[50,60,70]);
+        let right = solid(2,3,[20,30,40]);
+        let result = composite(region, &[Layer { image:&left,origin:[-4.0,0.0],keep:[-4.0,0.0,3.0,2.0] },
+            Layer { image:&right,origin:[0.0,-1.0],keep:[0.0,-1.0,2.0,3.0] }]);
+        assert_eq!(result.px(0,0), &[0,0,0,255]);
+        assert_eq!(result.px(0,1), left.px(0,0));
+        assert_eq!(result.px(3,1), &[0,0,0,255]);
+        assert_eq!(result.px(4,0), right.px(0,0));
+        assert!(desktop_bounds(&[]).is_none());
+        assert!(desktop_bounds(&[[0,0,100_000,100_000]]).is_none());
     }
 
     #[test]

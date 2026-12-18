@@ -181,6 +181,18 @@ class EarlyTranscriber:
         self.stats.wait_ms = (time.perf_counter() - t0) * 1000
         return text
 
+    def preview(self) -> str | None:
+        """A completed transcription at the current quiet pause, retaining
+        the final take() result. A resumed sound invalidates it immediately."""
+        task = self._task
+        if not self._valid or task is None or not task.done() or task.cancelled():
+            return None
+        try:
+            text = task.result()
+        except Exception:
+            return None
+        return text if isinstance(text, str) and text.strip() else None
+
     def cancel(self) -> None:
         """Drop any early run (the recording was discarded)."""
         task = self._task

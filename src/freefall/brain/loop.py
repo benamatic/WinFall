@@ -10,6 +10,7 @@ newest frame, held modifiers and confirmed commands.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import sys
 import time
@@ -506,6 +507,7 @@ class Brain:
         # turn that acted, and how many turns in a row repeated them.
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
+        self._prev_action_frame: bytes | None = None
         self._repeat_streak = 0
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
@@ -1761,9 +1763,11 @@ class Brain:
         )
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
-        logged = build_context(
-            **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
-        )
+        logged = None
+        if self.telemetry:
+            logged = (build_context(**{**parts, "hints": [h for h in self.hints if h not in self.private_hints],
+                                       "app_notes": None})
+                      if self.private_hints or parts["app_notes"] else context)
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
@@ -2005,17 +2009,24 @@ class Brain:
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
         True when the turn only tried to repeat itself again (every action
-        was skipped): the run is stuck. A repeat counts only when the screen
-        did not change during the turn: the same click on a wizard's Next, or
-        the same scroll down a page, that keeps changing the screen is making
-        progress, not stuck."""
+        was skipped): the run is stuck. A repeat counts when the screen did not
+        change during the turn or Windows returned to the same settled frame.
+        The same click on a wizard's Next, or scrolling to a different view,
+        can keep making progress."""
         acts = self._turn_actions
         if not acts:
             return False  # a turn without actions (say, wait) neither repeats nor resets
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
-        if acts == self._prev_actions and not moved:
+        # Windows UIA/WGC may capture a transient focus or button animation
+        # during a repeated action. If the settled JPEG is identical to the
+        # last attempt, those intermediate frames were not lasting progress.
+        frame = self.ring.newest() if self.cfg.platform == "windows" and not self._frames_held_now() else None
+        fingerprint = hashlib.sha256(frame.jpeg).digest() if frame is not None else None
+        same_settled_frame = fingerprint is not None and fingerprint == self._prev_action_frame
+        self._prev_action_frame = fingerprint
+        if acts == self._prev_actions and (not moved or same_settled_frame):
             self._repeat_streak += 1
         else:
             self._repeat_streak = 0
@@ -2482,9 +2493,20 @@ class Brain:
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but its last action changed nothing on screen (no turns left)"
                     break
-                p = await self._verify_done(summary) if self.cfg.verify_done else None
+                # An answer spoken to the user has no visual effect to verify.
+                # The Windows local completion model judges screen evidence and
+                # would otherwise refuse a successful conversational reply.
+                conversational = (
+                    self.cfg.platform == "windows"
+                    and bool(self.said)
+                    and not self._turn_mutated
+                    and not self._prev_actions
+                    and not self._turn_actions
+                )
+                verify = self.cfg.verify_done and not conversational
+                p = await self._verify_done(summary) if verify else None
                 result.verified_p = p
-                if self.cfg.verify_done and not self.cfg.dry_run and p is None:
+                if verify and not self.cfg.dry_run and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
                     result.error = (

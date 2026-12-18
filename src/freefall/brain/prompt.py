@@ -145,6 +145,18 @@ BACKGROUND_HINT = (
     "typing or pressing keys there."
 )
 
+WINDOWS_BACKGROUND_HINT = (
+    "Mode: background. Work inside the shared Windows app without changing the user's foreground focus. "
+    'To replace all text in an ordinary editor, use press ctrl+a then type "new text" on the next line. '
+    "Use raw type after select-all, because type #N appends to a field. The client verifies the selected "
+    "field and replacement. If selection fails, inspect the app and report the problem instead of appending. "
+    "For append, prefer type #N on the verified named text field. If its entire existing value is known from "
+    'the current screen or accessibility table, use press ctrl+a then type "exact existing value plus the requested suffix" '
+    "to preserve every existing character. Never replace a partly visible or unknown field value. Avoid click, End, "
+    "and unverified raw keyboard append; if neither verified path is available, inspect the field before acting. "
+    "Do not press Return for a plain text replacement unless the user explicitly asks for a new line or submission."
+)
+
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
 
 POINT_PROMPT = """
@@ -281,6 +293,10 @@ def system_prompt(
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
+    if not guide and platform == "windows":
+        prompt += ("\nWindows wheel scrolling: prefer nonzero DX or DY distances in multiples of 120 so an app sees "
+                   "complete wheel detents. Use 120 for a small scroll and 360 for an ordinary scroll. "
+                   "Send the intended distance in one scroll line, then inspect the result before another scroll.\n")
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1

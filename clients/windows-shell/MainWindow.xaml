@@ -1,0 +1,443 @@
+<Window x:Class="WinFall.WindowsShell.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="WinFall"
+        Width="620"
+        Height="680"
+        MinWidth="360"
+        MinHeight="500"
+        WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource WindowBackgroundBrush}"
+        Foreground="{DynamicResource TextBrush}"
+        Closing="OnClosing">
+    <Grid Margin="12" Background="{DynamicResource WindowBackgroundBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <TabControl x:Name="MainTabs" Grid.Row="0" PreviewMouseWheel="OnTabPreviewMouseWheel">
+            <TabItem Header="Task">
+                <ScrollViewer x:Name="TaskScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Foreground="{DynamicResource TextBrush}">
+                    <StackPanel Margin="10">
+                    <StackPanel Margin="0,0,0,12">
+                        <Label Content="Task" />
+                        <TextBox x:Name="TaskTextBox"
+                                 MinHeight="62" MaxHeight="132"
+                                 Padding="10"
+                                 AcceptsReturn="True"
+                                 TextWrapping="Wrap"
+                                 VerticalScrollBarVisibility="Auto"
+                                 Background="{DynamicResource InputBrush}"
+                                 BorderBrush="{DynamicResource BorderBrush}"
+                                 Foreground="{DynamicResource TextBrush}" />
+                        <TextBlock x:Name="TalkStatusTextBlock" Margin="0,6,0,0"
+                                   TextWrapping="Wrap" Foreground="{DynamicResource MutedTextBrush}"
+                                   Text="Voice listens locally on the selected microphone." />
+                        <TextBlock x:Name="VoiceDraftTextBlock" Visibility="Collapsed"
+                                   Margin="0,4,0,0" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource MutedTextBrush}" />
+                        <Label Content="Answer" Margin="0,6,0,0" />
+                        <CheckBox x:Name="SpeakRepliesCheckBox" Foreground="{DynamicResource TextBrush}" Margin="0,0,0,4"><TextBlock Text="Speak replies with Windows system voice" TextWrapping="Wrap"/></CheckBox>
+                        <TextBox x:Name="AnswerTextBox"
+                                 MinHeight="40" MaxHeight="105" Padding="8"
+                                 IsReadOnly="True" TextWrapping="Wrap"
+                                 VerticalScrollBarVisibility="Auto"
+                                 Background="{DynamicResource SurfaceBrush}"
+                                 BorderBrush="{DynamicResource BorderBrush}"
+                                 Foreground="{DynamicResource TextBrush}" />
+                    </StackPanel>
+                    <Border Margin="0,0,0,12" Padding="12"
+                            Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1" CornerRadius="6">
+                        <StackPanel>
+                            <Label Content="Mode" />
+                            <ComboBox x:Name="ModeComboBox" SelectedIndex="0" Padding="7"
+                                      SelectionChanged="OnModeChanged"
+                                      Background="{DynamicResource InputBrush}" Foreground="{DynamicResource TextBrush}">
+                                <ComboBoxItem Content="Dry-run" Tag="DryRun" />
+                                <ComboBoxItem Content="Background" Tag="Background" />
+                                <ComboBoxItem Content="Guide" Tag="Guide" />
+                                <ComboBoxItem Content="Drive (private app)" Tag="Drive" />
+                                <ComboBoxItem Content="Drive (entire desktop)" Tag="DriveDesktop" />
+                            </ComboBox>
+                            <TextBlock x:Name="ModeNote" Margin="0,6,0,0" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource MutedTextBrush}" Text="Plans actions without sending input." />
+                            <StackPanel x:Name="PrivateAppPanel" Margin="0,8,0,0">
+                                <Label Content="Private app target (optional)" />
+                                <TextBox x:Name="PrivateAppTextBox" Padding="7"
+                                         Background="{DynamicResource InputBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                                         Foreground="{DynamicResource TextBrush}" />
+                            </StackPanel>
+                            <StackPanel x:Name="DriveConsentPanel" Visibility="Collapsed" Margin="0,8,0,0">
+                                <TextBlock Text="Drive can click and type in the selected private app. You can stop WinFall with Esc twice."
+                                           FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <CheckBox x:Name="DriveConsentCheckBox" Margin="0,6,0,0" Checked="OnDriveConsentChanged" Unchecked="OnDriveConsentChanged">
+                                    <TextBlock Text="I explicitly allow Drive in this private app for this session." TextWrapping="Wrap"/>
+                                </CheckBox>
+                            </StackPanel>
+                            <StackPanel x:Name="DesktopDriveConsentPanel" Visibility="Collapsed" Margin="0,8,0,0">
+                                <TextBlock Text="Drive can view the shared desktop pixels and use your global pointer and keyboard in eligible apps. Your own input interrupts automation. Press Esc twice to stop."
+                                           FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <CheckBox x:Name="DesktopDriveConsentCheckBox" Margin="0,6,0,0" Checked="OnDriveConsentChanged" Unchecked="OnDriveConsentChanged">
+                                    <TextBlock Text="I explicitly allow Drive across my entire desktop for this session." TextWrapping="Wrap"/>
+                                </CheckBox>
+                            </StackPanel>
+                            <StackPanel x:Name="BackgroundScreenConsentPanel" Visibility="Collapsed" Margin="0,8,0,0">
+                                <TextBlock Text="With no private target, Background can see your screen and act on eligible apps as the task requires."
+                                           FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <CheckBox x:Name="BackgroundScreenConsentCheckBox" Margin="0,6,0,0" Checked="OnBackgroundScreenConsentChanged" Unchecked="OnBackgroundScreenConsentChanged">
+                                    <TextBlock Text="I explicitly allow screen-wide Background for this session." TextWrapping="Wrap"/>
+                                </CheckBox>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                    <Border Padding="12"
+                            Background="{DynamicResource SurfaceBrush}"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="6">
+                        <StackPanel>
+                            <TextBlock x:Name="OnboardingTextBlock"
+                                       Margin="0,0,0,6"
+                                       TextWrapping="Wrap"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource AccentBrush}"
+                                       Text="Welcome: start with Dry-run, review the disclosure, then use Run." />
+                            <TextBlock FontWeight="SemiBold" Text="Privacy and disclosure" />
+                            <TextBlock x:Name="DisclosureTextBlock" Margin="0,6,0,0"
+                                       Foreground="{DynamicResource SecondaryTextBrush}"
+                                       TextWrapping="Wrap"
+                                       Text="Before starting, the Windows client may use UI Automation, screen capture, and (when selected) microphone input, then send permitted media to the configured brain. When Memory is enabled, recent user tasks and stated preferences are available to the selected model. Hosted providers may receive screen/audio data. UAC or elevated windows can be unavailable to a non-elevated shell. A private app target narrows capture scope. Dry-run plans input without posting it." />
+                            <CheckBox x:Name="DisclosureAcceptedCheckBox"
+                                      Margin="0,10,0,0"
+                                      Foreground="{DynamicResource TextBrush}"
+                                      ><TextBlock Text="I have read the disclosure and want to start this session." TextWrapping="Wrap"/></CheckBox>
+                            <TextBlock x:Name="DisclosureStatusTextBlock"
+                                       Margin="0,6,0,0"
+                                       TextWrapping="Wrap"
+                                       Foreground="{DynamicResource MutedTextBrush}"
+                                       Text="No run has started; no media is being sent by this shell." />
+                        </StackPanel>
+                    </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="Status">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Foreground="{DynamicResource TextBrush}">
+                <Grid Margin="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <Border Grid.Row="0"
+                            Padding="12"
+                            Background="{DynamicResource SurfaceBrush}"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="6">
+                        <StackPanel>
+                            <TextBlock TextWrapping="Wrap" x:Name="ConnectionDetailTextBlock"
+                                       Margin="0,8,0,0"
+                                       Foreground="{DynamicResource SecondaryTextBrush}"
+                                       Text="Connection: not started" />
+                            <TextBlock TextWrapping="Wrap" x:Name="TaskStatusTextBlock"
+                                       Margin="0,3,0,0"
+                                       Foreground="{DynamicResource SecondaryTextBrush}"
+                                       Text="Task: idle" />
+                            <TextBlock TextWrapping="Wrap" x:Name="SafetyStatusTextBlock"
+                                       Margin="0,3,0,0"
+                                       Foreground="{DynamicResource SecondaryTextBrush}"
+                                       Text="Safety: no active safety event" />
+                            <TextBlock x:Name="RecoveryTextBlock"
+                                       Margin="0,8,0,0"
+                                       TextWrapping="Wrap"
+                                       Foreground="{DynamicResource MutedTextBrush}"
+                                       Text="Recovery: Stop can be repeated; the shell waits for the client to exit and reaps it." />
+                        </StackPanel>
+                    </Border>
+                    <WrapPanel Grid.Row="1" Margin="0,10,0,10" Orientation="Horizontal">
+                        <TextBlock Margin="0,0,8,0" VerticalAlignment="Center" FontWeight="SemiBold" Text="Overlay state" />
+                        <ComboBox x:Name="OverlayStateComboBox"
+                                  Width="120"
+                                  SelectedIndex="0"
+                                  Foreground="{DynamicResource TextBrush}">
+                            <ComboBoxItem Content="Idle" Tag="Idle" />
+                            <ComboBoxItem Content="Listening" Tag="Listening" />
+                            <ComboBoxItem Content="Thinking" Tag="Thinking" />
+                            <ComboBoxItem Content="Working" Tag="Working" />
+                            <ComboBoxItem Content="Waiting for you" Tag="Waiting" />
+                            <ComboBoxItem Content="Paused" Tag="Paused" />
+                            <ComboBoxItem Content="Error" Tag="Error" />
+                            <ComboBoxItem Content="Done" Tag="Done" />
+                        </ComboBox>
+                        <TextBlock Margin="0,0,8,0" VerticalAlignment="Center" FontWeight="SemiBold" Text="Safety target" />
+                        <TextBox x:Name="SafetyTargetTextBox"
+                                 Width="215"
+                                 Padding="5"
+                                 ToolTip="Preview format: x,y,width,height | label"
+                                 Background="{DynamicResource InputBrush}"
+                                 BorderBrush="{DynamicResource BorderBrush}"
+                                 Foreground="{DynamicResource TextBrush}" />
+                        <Button Margin="10,0,0,0"
+                                Padding="10,4"
+                                Content="Apply overlay"
+                                Click="OnApplyOverlayClicked" />
+                        <Button Margin="6,0,0,0"
+                                Padding="10,4"
+                                Content="Hide"
+                                Click="OnHideOverlayClicked" />
+                        <Button Margin="6,0,0,0"
+                                Padding="10,4"
+                                Content="Clear annotations"
+                                Click="OnClearOverlayTargetClicked" />
+                    </WrapPanel>
+                    <WrapPanel Grid.Row="2" Margin="0,10,0,10" Orientation="Horizontal">
+                        <CheckBox x:Name="LivePreviewCheckBox"
+                                  VerticalAlignment="Center"
+                                  Foreground="{DynamicResource TextBrush}"
+                                  Content="Live UI preview"
+                                  ToolTip="The client protocol must advertise live capability before live capture is enabled." />
+                        <Button Margin="14,0,0,0"
+                                Padding="10,4"
+                                Content="Reconnect"
+                                Click="OnReconnectClicked" />
+                        <TextBlock TextWrapping="Wrap" MaxWidth="270" x:Name="LiveStatusTextBlock"
+                                   Margin="12,0,0,0"
+                                   VerticalAlignment="Center"
+                                    Foreground="{DynamicResource MutedTextBrush}"
+                                   Text="Live: inactive; reconnect is safe and capture-free." />
+                    </WrapPanel>
+                    <GroupBox Grid.Row="3" Header="Status and diagnostics" Foreground="{DynamicResource SecondaryTextBrush}" BorderBrush="{DynamicResource BorderBrush}">
+                        <TextBox x:Name="DiagnosticsTextBox"
+                                 Margin="8"
+                                 Height="160"
+                                 IsReadOnly="True"
+                                 AcceptsReturn="True"
+                                 TextWrapping="Wrap"
+                                 VerticalScrollBarVisibility="Auto"
+                                  Background="{DynamicResource DiagnosticsBrush}"
+                                 BorderThickness="0"
+                                  Foreground="{DynamicResource DiagnosticsTextBrush}"
+                                 FontFamily="Consolas" />
+                    </GroupBox>
+                </Grid>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="Tasks">
+                <Grid Margin="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <ListBox x:Name="SessionTasksListBox" SelectionChanged="OnSessionTaskSelectionChanged"
+                             DisplayMemberPath="Display" ScrollViewer.HorizontalScrollBarVisibility="Disabled" Background="{DynamicResource SurfaceBrush}"
+                             Foreground="{DynamicResource TextBrush}" />
+                    <WrapPanel Grid.Row="1" Margin="0,10,0,0">
+                        <Button x:Name="ActivateTaskButton" Content="Activate" Tag="task_activate" IsEnabled="False"
+                                Padding="10,5" Click="OnTaskActionClicked" />
+                        <Button x:Name="DismissTaskButton" Content="Dismiss" Tag="task_dismiss" IsEnabled="False"
+                                Margin="8,0,0,0" Padding="10,5" Click="OnTaskActionClicked" />
+                        <Button x:Name="FinishTaskButton" Content="Finish" Tag="task_finish" IsEnabled="False"
+                                Margin="8,0,0,0" Padding="10,5" Click="OnTaskActionClicked" />
+                    </WrapPanel>
+                </Grid>
+            </TabItem>
+            <TabItem Header="History">
+                <Grid Margin="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <CheckBox x:Name="ActivityViewCheckBox" Margin="0,0,0,8"
+                              Content="Review recorded activity" Checked="OnActivityViewChanged" Unchecked="OnActivityViewChanged" />
+                    <ListBox x:Name="HistoryListBox" Grid.Row="1"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             Background="{DynamicResource SurfaceBrush}"
+                             BorderBrush="{DynamicResource BorderBrush}" Foreground="{DynamicResource TextBrush}" />
+                    <ListBox x:Name="ActivityListBox" Grid.Row="1" Visibility="Collapsed"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             Background="{DynamicResource SurfaceBrush}"
+                             BorderBrush="{DynamicResource BorderBrush}" Foreground="{DynamicResource TextBrush}">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding Display}" TextWrapping="Wrap" />
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <StackPanel Grid.Row="2" Margin="0,10,0,0">
+                        <Button x:Name="ClearHistoryButton" Padding="10,5" Content="Clear local history" Click="OnClearHistoryClicked" />
+                        <TextBlock x:Name="HistoryHelpText" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="{DynamicResource MutedTextBrush}"
+                                   Text="Bounded to 20 redacted entries; task text is never stored raw." />
+                        <Button x:Name="ClearActivityButton" Visibility="Collapsed" Padding="10,5"
+                                Content="Clear recorded activity" Click="OnClearActivityClicked" />
+                        <TextBlock x:Name="ActivityHelpText" Visibility="Collapsed" Margin="0,6,0,0" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource MutedTextBrush}"
+                                   Text="Last 256 events this session, in observed order. Review only; no command arguments or screen content are retained." />
+                    </StackPanel>
+                </Grid>
+            </TabItem>
+            <TabItem Header="Memory">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Foreground="{DynamicResource TextBrush}">
+                    <StackPanel Margin="10">
+                        <CheckBox x:Name="MemoryEnabledCheckBox" VerticalAlignment="Center"
+                                  Foreground="{DynamicResource TextBrush}"><TextBlock Text="Use standing preferences and remember recent tasks" TextWrapping="Wrap"/></CheckBox>
+                        <TextBlock x:Name="MemoryStatusTextBlock" Margin="0,8,0,8"
+                                   Foreground="{DynamicResource MutedTextBrush}" TextWrapping="Wrap" />
+                        <TextBlock FontWeight="SemiBold" Text="Standing preferences" />
+                        <TextBlock Margin="0,4,0,6" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource MutedTextBrush}"
+                                   Text="Write preferences for future requests, up to 600 characters. Your current request takes priority. Do not include credentials." />
+                        <TextBox x:Name="CustomInstructionsTextBox"
+                                 AcceptsReturn="True" TextWrapping="Wrap"
+                                 MinHeight="80" MaxHeight="130" VerticalScrollBarVisibility="Auto"/>
+                        <Button HorizontalAlignment="Left" Margin="0,6,0,0" Padding="10,4"
+                                Content="Save standing preferences" Click="OnSaveCustomInstructionsClicked" />
+                        <TextBlock x:Name="CustomInstructionsStatusTextBlock" Margin="0,4,0,8"
+                                   TextWrapping="Wrap" Foreground="{DynamicResource MutedTextBrush}" />
+                        <TextBlock FontWeight="SemiBold" Text="Memory shared with the planner" />
+                        <TextBox x:Name="MemoryTextBox" Margin="0,6,0,0" MinHeight="110" MaxHeight="200"
+                                 IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                 Foreground="{DynamicResource TextBrush}" Background="{DynamicResource InputBrush}" />
+                        <WrapPanel Margin="0,8,0,0">
+                            <Button Padding="10,4" Content="Clear remembered tasks" Click="OnClearRememberedClicked" />
+                            <Button Margin="10,0,0,0" Padding="10,4" Content="Clear all memory" Click="OnClearMemoryClicked" />
+                        </WrapPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="Settings">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Foreground="{DynamicResource TextBrush}">
+                <Grid Margin="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <Label Grid.Row="2" Content="Brain endpoint (no credential)" />
+                    <TextBox x:Name="BrainEndpointTextBox" Grid.Row="3"
+                             Padding="7"
+                             Text="ws://127.0.0.1:8765/v1/session"
+                             Background="{DynamicResource InputBrush}"
+                             BorderBrush="{DynamicResource BorderBrush}"
+                             Foreground="{DynamicResource TextBrush}" />
+                    <WrapPanel Grid.Row="0" Margin="0,0,0,10">
+                        <Label VerticalAlignment="Center" Content="Requested provider" />
+                        <ComboBox x:Name="ProviderComboBox" SelectionChanged="OnProviderSelectionChanged"
+                                  Width="190"
+                                  Margin="0,0,0,0"
+                                  Padding="7"
+                                  SelectedIndex="0"
+                                   Foreground="{DynamicResource TextBrush}">
+                            <ComboBoxItem Content="Local / self-hosted" Tag="local" />
+                            <ComboBoxItem Content="Ollama (local)" Tag="ollama" />
+                            <ComboBoxItem Content="Use my ChatGPT plan" Tag="chatgpt" />
+                            <ComboBoxItem Content="OpenAI-compatible hosted" Tag="openai-compatible" />
+                            <ComboBoxItem Content="Other hosted provider" Tag="hosted" />
+                        </ComboBox>
+                        <Button Margin="12,0,0,0" Padding="10,4" Content="Validate setup" Click="OnValidateProviderClicked" />
+                    </WrapPanel>
+                    <StackPanel Grid.Row="1">
+                        <WrapPanel>
+                            <Label VerticalAlignment="Center" Content="Model" />
+                            <ComboBox x:Name="ModelTextBox" Width="220" Margin="0,0,0,0" Padding="7"
+                                      Style="{x:Null}" IsEditable="True" IsTextSearchEnabled="True" Text="local-default"
+                                      Background="{DynamicResource InputBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                                      Foreground="{DynamicResource TextBrush}" />
+                            <Button x:Name="RefreshModelsButton" Margin="12,0,0,0" Padding="10,4"
+                                    Content="Refresh Ollama models" Click="OnRefreshModelsClicked" />
+                        </WrapPanel>
+                        <TextBlock x:Name="OllamaModelsStatusTextBlock" Margin="0,5,0,0" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource MutedTextBrush}" />
+                        <StackPanel x:Name="ChatGPTPlanPanel" Visibility="Collapsed" Margin="0,8,0,0">
+                            <Button HorizontalAlignment="Left" Padding="10,4" Content="Check ChatGPT sign-in"
+                                    Click="OnCheckChatGPTPlanClicked" />
+                            <TextBlock x:Name="ChatGPTPlanStatusTextBlock" Margin="0,4,0,0"
+                                       TextWrapping="Wrap" Foreground="{DynamicResource MutedTextBrush}" />
+                        </StackPanel>
+                    </StackPanel>
+                    <StackPanel Grid.Row="4" Margin="0,14,0,0">
+                        <Label VerticalAlignment="Center" Content="Microphone" />
+                        <ComboBox x:Name="MicrophoneComboBox"
+                                  DisplayMemberPath="Name"
+                                  Margin="0,3,0,0"
+                                  Padding="7"
+                                   Foreground="{DynamicResource TextBrush}" />
+                        <Button Margin="0,6,0,0" HorizontalAlignment="Left" Padding="10,4" Content="Refresh" Click="OnRefreshMicrophonesClicked" />
+                    </StackPanel>
+                    <StackPanel Grid.Row="5" Margin="0,14,0,0">
+                        <WrapPanel>
+                            <Label VerticalAlignment="Center" Content="Global shortcut" />
+                            <ComboBox x:Name="ShortcutComboBox" Width="140" Margin="0,0,0,0" Padding="7"/>
+                            <ComboBox x:Name="ShortcutActionComboBox" Width="150" Margin="6,0,0,0" Padding="7"/>
+                        </WrapPanel>
+                        <TextBlock x:Name="ShortcutStatusTextBlock" Margin="0,6,0,0" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource MutedTextBrush}" Text="Registering…" />
+                        <TextBlock Margin="0,4,0,0" TextWrapping="Wrap" Foreground="{DynamicResource MutedTextBrush}"
+                                   Text="Choose Hold to talk to record only while the shortcut keys are held. Mute disables voice input." />
+                    </StackPanel>
+                    <StackPanel Grid.Row="6" Margin="0,14,0,0">
+                        <Label Content="Action speed" />
+                        <ComboBox x:Name="ActionSpeedComboBox" Padding="7" SelectedIndex="0"
+                                  Foreground="{DynamicResource TextBrush}">
+                            <ComboBoxItem Content="Normal (up to 60/min)" Tag="60" />
+                            <ComboBoxItem Content="Fast (up to 120/min)" Tag="120" />
+                        </ComboBox>
+                        <TextBlock Margin="0,4,0,8" TextWrapping="Wrap" Foreground="{DynamicResource MutedTextBrush}"
+                                   Text="Limits desktop action rate. Changing speed ends the session; acknowledge the disclosure to reconnect." />
+                        <WrapPanel>
+                            <Label VerticalAlignment="Center" Content="Maximum seconds" />
+                            <TextBox x:Name="SecondsTextBox"
+                                     Width="90" Margin="12,0,0,0" Padding="7" Text="30"
+                                     Background="{DynamicResource InputBrush}"
+                                     BorderBrush="{DynamicResource BorderBrush}"
+                                     Foreground="{DynamicResource TextBrush}" />
+                        </WrapPanel>
+                    </StackPanel>
+                    <WrapPanel Grid.Row="7" Margin="0,14,0,0">
+                        <Button Padding="10,5" Content="Save non-secret settings" Click="OnSaveSettingsClicked" />
+                        <Button Margin="10,0,0,0" Padding="10,5" Content="Check brain" Click="OnCheckBrainClicked" />
+                        <Button Margin="10,0,0,0" Padding="10,5" Content="Start bundled brain" Click="OnStartBrainClicked" />
+                        <TextBlock x:Name="SettingsStatusTextBlock"
+                                   Margin="12,0,0,0"
+                                   VerticalAlignment="Center" TextWrapping="Wrap" MaxWidth="270"
+                                   Foreground="{DynamicResource MutedTextBrush}" />
+                    </WrapPanel>
+                    <TextBlock Grid.Row="8"
+                               Margin="0,18,0,0"
+                                Foreground="{DynamicResource MutedTextBrush}"
+                               TextWrapping="Wrap"
+                               Text="Provider, model, brain endpoint, duration and action speed are saved for the next run. Private app targets remain session-only." />
+                </Grid>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+
+        <Border Grid.Row="1" Padding="0,10,0,0" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource BorderBrush}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="ConnectionStatusText" VerticalAlignment="Center" Margin="0,0,6,0"
+                           TextWrapping="Wrap" Foreground="{DynamicResource MutedTextBrush}" Text="Ready" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                    <Button x:Name="TalkButton" MinWidth="65" Margin="0,0,6,0" Padding="10,6"
+                            Content="Mute" Click="OnTalkClicked" />
+                    <Button x:Name="StopButton" MinWidth="65" Margin="0,0,6,0" Padding="10,6"
+                            Content="Stop" Click="OnStopClicked" />
+                    <Button x:Name="RunButton" MinWidth="65" Padding="10,6" Content="Run"
+                            IsDefault="True" Click="OnRunClicked" Style="{StaticResource PrimaryButtonStyle}" />
+                </StackPanel>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

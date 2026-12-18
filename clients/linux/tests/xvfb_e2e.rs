@@ -218,12 +218,16 @@ fn xvfb_end_to_end() {
         assert_eq!(real.target, Some(target), "--private resolved to the fixture");
         let args = Args {
             brain: format!("ws://127.0.0.1:{port}/v1/session"),
+            expected_provider: None,
             text: Some("show me a dry run".into()),
             mode: Mode::DryRun,
             private: Some("freefall-fixture".into()),
             fake: false,
             seconds: 20,
             yes: false,
+            background_screen_consent: false,
+            desktop_drive_consent: false,
+            action_rate_per_minute: None,
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");
         let monitor = freefall_linux::require_monitor(Mode::DryRun, real.monitor).unwrap();

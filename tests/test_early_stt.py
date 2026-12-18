@@ -76,6 +76,50 @@ def test_pause_then_release_uses_the_early_transcript():
     asyncio.run(run())
 
 
+def test_completed_preview_is_current_until_speech_resumes():
+    async def run():
+        early = EarlyTranscriber(CountingSTT("scroll down"), RATE)
+        feed_all(early, voiced(600), quiet(400))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert early.preview() == "scroll down"
+        early.feed(voiced(90), voiced(600) + quiet(400) + voiced(90))
+        assert early.preview() is None
+        assert await early.take() is None
+
+    asyncio.run(run())
+
+
+def test_windows_owned_scroll_runs_before_audio_end_and_is_not_repeated(monkeypatch):
+    from test_server import ack
+    from brain_host import as_brain_host
+    as_brain_host(monkeypatch, "windows")
+
+    stt = CountingSTT("Scroll down.")
+    monkeypatch.setattr("freefall.server.session.make_stt", lambda *a, **kw: stt)
+
+    async def run():
+        async with client("background", platform="windows", target_app="FixtureApp") as (ws, s):
+            s.cfg.provider = "chatgpt:gpt-6-luna"
+            s.cfg.stt = "parakeet:v3"
+            s.cfg.stt_early = "on"
+            for seq, chunk in enumerate((voiced(600), quiet(400)), 1):
+                await ws.send(HEADER.pack(2, 0, seq) + chunk)
+            await asyncio.sleep(0.05)
+            await ws.send(HEADER.pack(2, 0, 3) + quiet(180))
+            command = (await until(ws, "computer.commands"))["cmds"][0]
+            assert command["line"].startswith("scroll ")
+            assert s.early_action is not None
+            await ack(ws, command)
+            await until(ws, "task.updated", state="done")
+            await send(ws, "input.audio.end")
+            await until(ws, "computer.label.updated", label="Speech committed")
+            assert len(s.tasks.list()) == 1
+            assert len(stt.calls) == 1
+
+    asyncio.run(run())
+
+
 def test_speaking_again_after_the_pause_discards_the_early_transcript():
     async def run():
         stt = CountingSTT()
