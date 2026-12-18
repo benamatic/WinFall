@@ -264,3 +264,9 @@ This is a later local source validation. The previously built 0.3.19 MSI remains
 - [x] Release and independent QA MSI Preflight passed (version, package identity, upgrade rows, required payload, PATH and Start menu). WinFall 0.3.20 x64 unsigned development MSI is 55,042,206 bytes, SHA-256 FF538C16160CE9648103EDF9A9AA437AEB11439CC0DC0B8D8ED7D0CDA2DADAE8.
 
 Prior 0.3.19 and 0.3.18 artifacts remain preserved. No install, signing, GitHub upload or push was performed. Physical Drive, broad real-app and physical microphone acceptance remain open.
+
+### 0.3.20 installation attempt
+
+- [x] Verified existing installed 0.3.19 registry record and all 4,746 prior package-stage hashes, no extras. Captured existing settings hash before upgrade.
+- [ ] Upgrade installed 0.3.20. The authorized Windows MSI invocation requested administrator elevation; Windows canceled the UAC operation before starting the installer. No install transaction/log was created. Independent QA confirmed 0.3.19 payload and settings remained byte-for-byte unchanged.
+- [ ] Independent installed 0.3.20 smoke test awaits successful authorized upgrade. Development package verification remains passed; physical hardware and broader app acceptance remain open.
